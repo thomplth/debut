@@ -150,16 +150,31 @@ private final class TestClock: @unchecked Sendable {
 
 /// Polls instead of sleeping a fixed span, so a loaded machine slows the test down
 /// rather than failing it.
+@MainActor
 private func waitUntil(
     timeout: TimeInterval = livenessTimeout,
     _ condition: () -> Bool
-) -> Bool {
+) async -> Bool {
     let deadline = Date() + timeout
     while Date() < deadline {
         if condition() { return true }
-        Thread.sleep(forTimeInterval: 0.01)
+        try? await Task.sleep(for: .milliseconds(10))
     }
     return condition()
+}
+
+extension DispatchSemaphore {
+    /// Suspends rather than blocks, so the main queue keeps delivering the controller's work.
+    @MainActor
+    func signalled(by deadline: DispatchTime) async -> DispatchTimeoutResult {
+        while !isSignalled() {
+            guard DispatchTime.now() < deadline else { return .timedOut }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return .success
+    }
+
+    private func isSignalled() -> Bool { wait(timeout: .now()) == .success }
 }
 
 /// Every window asked for by capture calls made after the first `since` calls. An overlay open
@@ -168,7 +183,11 @@ private func requestedIDs(_ service: MockWindowService, since mark: Int) -> Set<
     Set(service.captureRequests.dropFirst(mark).flatMap { $0 })
 }
 
+// The controller hands work to the main queue. Driven from another thread, that work ran in the
+// middle of a test's own calls and crashed the suite under load; on the main actor it runs only
+// while a test awaits.
 @Suite("SpaceController", .serialized)
+@MainActor
 struct SpaceControllerTests {
 
     @Test("Quick release finalizes its correlated presentation as cancelled")
@@ -414,7 +433,7 @@ struct SpaceControllerTests {
     }
 
     @Test("Presentation deadline preserves the originating trace")
-    func presentationDeadlinePreservesTrace() throws {
+    func presentationDeadlinePreservesTrace() async throws {
         let performance = PerformanceRecorder(resourceReader: UnavailableProcessResourceReader())
         let overlay = OverlayPresentationRecorder(performanceRecorder: performance)
         let controller = SpaceController(
@@ -430,7 +449,7 @@ struct SpaceControllerTests {
 
         controller.handleKeyEvent(.cmdTabHold, overlayPresentation: context)
 
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
         #expect(delegate.presentationContexts == [context])
         let phases = try #require(overlay.snapshot().active.first).phases.map(\.phase)
         #expect(phases.contains(.presentationDeadlineFired))
@@ -859,7 +878,7 @@ struct SpaceControllerTests {
     }
 
     @Test("Cmd+Tab handling returns before window preview capture finishes")
-    func cmdTabReturnsBeforePreviewCaptureFinishes() {
+    func cmdTabReturnsBeforePreviewCaptureFinishes() async {
         let windowService = DelayedCaptureWindowService(captureDelay: 0.35)
         let keyboardService = MockKeyboardService()
         let controller = SpaceController(
@@ -879,11 +898,11 @@ struct SpaceControllerTests {
         let handlingDuration = ContinuousClock.now - start
 
         #expect(handlingDuration < .milliseconds(50))
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
     }
 
     @Test("Quick Cmd+Tab release switches without presenting overlay UI")
-    func quickCmdTabReleaseDoesNotPresentOverlay() {
+    func quickCmdTabReleaseDoesNotPresentOverlay() async {
         let (controller, windowService, keyboardService) = makeController()
         let delegate = PreviewRefreshDelegate()
         controller.delegate = delegate
@@ -900,8 +919,8 @@ struct SpaceControllerTests {
         keyboardService.simulateEvent(.cmdTabHold)
         keyboardService.simulateEvent(.cmdRelease)
 
-        #expect(delegate.overlayOpened.wait(timeout: .now() + 0.35) == .timedOut)
-        #expect(delegate.overlayClosed.wait(timeout: .now()) == .timedOut)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + 0.35) == .timedOut)
+        #expect(await delegate.overlayClosed.signalled(by: .now()) == .timedOut)
         #expect(windowService.raisedWindowID == 202)
         #expect(!controller.isSpaceManagerVisible)
     }
@@ -939,7 +958,7 @@ struct SpaceControllerTests {
     /// The system switcher fades out only when a choice is committed — a released modifier or a
     /// clicked card — and vanishes when cancelled, by Escape or a click on the backdrop.
     @Test("Committing a selection closes the overlay with a fade, cancelling without one")
-    func commitFadesAndCancelDoesNot() {
+    func commitFadesAndCancelDoesNot() async {
         let keyboardService = MockKeyboardService()
         let controller = SpaceController(
             windowService: MockWindowService(),
@@ -958,39 +977,39 @@ struct SpaceControllerTests {
         }
 
         keyboardService.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
         keyboardService.simulateEvent(.cmdRelease)
-        #expect(delegate.overlayClosed.wait(timeout: .now()) == .success)
+        #expect(await delegate.overlayClosed.signalled(by: .now()) == .success)
 
         keyboardService.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
         keyboardService.simulateEvent(.escape)
-        #expect(delegate.overlayClosed.wait(timeout: .now()) == .success)
+        #expect(await delegate.overlayClosed.signalled(by: .now()) == .success)
         keyboardService.simulateEvent(.cmdRelease)
 
         keyboardService.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
         controller.commitOverlaySelection(spaceIndex: 0, windowIndex: 1)
-        #expect(delegate.overlayClosed.wait(timeout: .now()) == .success)
+        #expect(await delegate.overlayClosed.signalled(by: .now()) == .success)
         keyboardService.simulateEvent(.cmdRelease)
 
         keyboardService.simulateEvent(.altTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
         controller.commitAltTabSelection(index: 1)
-        #expect(delegate.overlayClosed.wait(timeout: .now()) == .success)
+        #expect(await delegate.overlayClosed.signalled(by: .now()) == .success)
         keyboardService.simulateEvent(.cmdRelease)
 
         keyboardService.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
         controller.dismissOverlayFromPointer()
-        #expect(delegate.overlayClosed.wait(timeout: .now()) == .success)
+        #expect(await delegate.overlayClosed.signalled(by: .now()) == .success)
         keyboardService.simulateEvent(.cmdRelease)
 
         #expect(delegate.closeFades == [true, false, true, true, false])
     }
 
     @Test("Held Cmd+Tab presents overlay UI after a short delay")
-    func heldCmdTabPresentsOverlayAfterDelay() throws {
+    func heldCmdTabPresentsOverlayAfterDelay() async throws {
         let performance = PerformanceRecorder(resourceReader: UnavailableProcessResourceReader())
         let overlay = OverlayPresentationRecorder(performanceRecorder: performance)
         let keyboardService = MockKeyboardService()
@@ -1007,18 +1026,18 @@ struct SpaceControllerTests {
 
         controller.handleKeyEvent(.cmdTabHold, overlayPresentation: context)
 
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
         let trace = try #require(overlay.snapshot().active.first { $0.traceID == context.traceID })
         let scheduled = try #require(trace.phases.first { $0.phase == .presentationScheduled })
         let deadline = try #require(trace.phases.first { $0.phase == .presentationDeadlineFired })
         #expect(deadline.elapsedMilliseconds - scheduled.elapsedMilliseconds >= 190)
 
         controller.handleKeyEvent(.escape, overlayPresentation: context)
-        #expect(delegate.overlayClosed.wait(timeout: .now()) == .success)
+        #expect(await delegate.overlayClosed.signalled(by: .now()) == .success)
     }
 
     @Test("Moving a window updates the visible overlay without reopening it")
-    func movingWindowDoesNotReopenOverlay() {
+    func movingWindowDoesNotReopenOverlay() async {
         let (controller, _, keyboardService) = makeController()
         let delegate = PreviewRefreshDelegate()
         controller.delegate = delegate
@@ -1038,12 +1057,12 @@ struct SpaceControllerTests {
         controller.spaceManager.activateSpace(id: sourceSpaceID)
 
         keyboardService.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
 
         keyboardService.simulateEvent(.moveWindowDown)
 
-        #expect(delegate.overlayUpdated.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + 0.1) == .timedOut)
+        #expect(await delegate.overlayUpdated.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + 0.1) == .timedOut)
         #expect(controller.selectedSpaceIndex == 1)
         #expect(controller.spaceManager.spaces[1].windows.isEmpty)
         #expect(controller.overlaySpaceManager.spaces[1].windows.map(\.windowID) == [101])
@@ -1058,7 +1077,7 @@ struct SpaceControllerTests {
     }
 
     @Test("A release the tap saw before the hold delay ran keeps the overlay hidden")
-    func releaseSeenBeforeStalledRevealKeepsOverlayHidden() {
+    func releaseSeenBeforeStalledRevealKeepsOverlayHidden() async {
         let keyboardService = MockKeyboardService()
         let controller = SpaceController(
             windowService: MockWindowService(),
@@ -1072,13 +1091,13 @@ struct SpaceControllerTests {
         keyboardService.simulateEvent(.cmdTabHold)
         keyboardService.simulateReleaseQueuedBehindStall()
 
-        #expect(delegate.overlayOpened.wait(timeout: .now() + 0.3) == .timedOut)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + 0.3) == .timedOut)
         keyboardService.simulateEvent(.cmdRelease)
         #expect(!controller.isSpaceManagerVisible)
     }
 
     @Test("Configured overlay presentation delay controls the hold threshold")
-    func configuredOverlayPresentationDelay() {
+    func configuredOverlayPresentationDelay() async {
         let windowService = MockWindowService()
         let keyboardService = MockKeyboardService()
         let controller = SpaceController(
@@ -1093,12 +1112,12 @@ struct SpaceControllerTests {
         keyboardService.simulateEvent(.cmdTabHold)
 
         // The injected delay must outlast the default threshold before opening.
-        #expect(delegate.overlayOpened.wait(timeout: .now() + 0.25) == .timedOut)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + 0.25) == .timedOut)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
     }
 
     @Test("A capture landing behind the visible overlay updates its card without rebuilding the overlay")
-    func visibleOverlayUpdatesCardInPlace() {
+    func visibleOverlayUpdatesCardInPlace() async {
         let windowService = DelayedCaptureWindowService(
             captureDelay: 0.35,
             capturedImage: makeTestImage()
@@ -1118,9 +1137,9 @@ struct SpaceControllerTests {
 
         keyboardService.simulateEvent(.cmdTabHold)
 
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
         let rebuildsBeforeCapture = delegate.previewSets.count
-        #expect(waitUntil { DispatchQueue.main.sync { controller.previewStore.slot(for: 101).image != nil } })
+        #expect(await waitUntil { controller.previewStore.slot(for: 101).image != nil })
         let preview = controller.windowPreviews[101]
         #expect(preview != nil)
         if let preview {
@@ -1131,7 +1150,7 @@ struct SpaceControllerTests {
     }
 
     @Test("Window previews reach their cards one at a time as concurrent captures finish")
-    func previewsPublishIncrementally() {
+    func previewsPublishIncrementally() async {
         let windowService = DelayedCaptureWindowService(
             captureDelay: 0,
             capturedImage: makeTestImage(),
@@ -1155,11 +1174,11 @@ struct SpaceControllerTests {
 
         keyboardService.simulateEvent(.cmdTabHold)
 
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { DispatchQueue.main.sync {
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil {
             controller.previewStore.slot(for: 101).image != nil
                 && controller.previewStore.slot(for: 202).image != nil
-        } })
+        })
         #expect(delegate.previewSets.isEmpty, "no capture may rebuild the overlay")
     }
 
@@ -1186,7 +1205,7 @@ struct SpaceControllerTests {
     }
 
     @Test("Disabling previews clears images and stops captures until re-enabled")
-    func previewFeatureChoice() throws {
+    func previewFeatureChoice() async throws {
         let (controller, windowSvc, keyboardSvc, delegate) = makeCacheController()
         controller.spaceManager.addWindow(
             SpaceWindow(windowID: 101, ownerBundleID: "com.a", ownerName: "A", windowTitle: "T1"),
@@ -1194,24 +1213,24 @@ struct SpaceControllerTests {
         )
         windowSvc.capturedImages = [101: makeTestImage()]
         controller.prewarmWindowPreviews()
-        #expect(waitUntil { controller.windowPreviews.count == 1 })
+        #expect(await waitUntil { controller.windowPreviews.count == 1 })
         let requests = windowSvc.captureRequests.count
         controller.windowPreviewsEnabled = false
         #expect(controller.windowPreviews.isEmpty)
         controller.prewarmWindowPreviews()
         keyboardSvc.simulateEvent(.altTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
         #expect(controller.windowPreviews.isEmpty)
         #expect(windowSvc.captureRequests.count == requests)
         keyboardSvc.simulateEvent(.escape)
         keyboardSvc.simulateEvent(.cmdRelease)
         controller.windowPreviewsEnabled = true
         controller.prewarmWindowPreviews()
-        #expect(waitUntil { controller.windowPreviews.count == 1 })
+        #expect(await waitUntil { controller.windowPreviews.count == 1 })
     }
 
     @Test("Hidden startup prewarm fills the cold preview cache")
-    func hiddenStartupPrewarmFillsColdCache() throws {
+    func hiddenStartupPrewarmFillsColdCache() async throws {
         let (controller, windowSvc, keyboardSvc, delegate) = makeCacheController()
         let firstSpaceID = controller.spaceManager.spaces[0].id
         controller.spaceManager.addFixtureDesktop()
@@ -1228,25 +1247,25 @@ struct SpaceControllerTests {
 
         controller.prewarmWindowPreviews()
 
-        #expect(waitUntil { controller.windowPreviews.count == 2 })
+        #expect(await waitUntil { controller.windowPreviews.count == 2 })
         #expect(Set(try #require(windowSvc.captureRequests.first)) == [101, 202])
         #expect(!controller.isSpaceManagerVisible)
-        #expect(delegate.overlayOpened.wait(timeout: .now()) == .timedOut)
-        #expect(delegate.overlayUpdated.wait(timeout: .now()) == .timedOut)
+        #expect(await delegate.overlayOpened.signalled(by: .now()) == .timedOut)
+        #expect(await delegate.overlayUpdated.signalled(by: .now()) == .timedOut)
 
         let activeWindowID = try #require(
             controller.spaceManager.activeSpace.windows.first?.windowID
         )
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { windowSvc.captureRequests.count == 2 })
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { windowSvc.captureRequests.count == 2 })
         #expect(Set(try #require(windowSvc.captureRequests.last)) == [activeWindowID],
                 "The first overlay should reuse every prewarmed preview except the active window")
         keyboardSvc.simulateEvent(.escape)
     }
 
     @Test("Cached previews are served without re-capturing")
-    func cachedPreviewsSkipCapture() throws {
+    func cachedPreviewsSkipCapture() async throws {
         let (controller, windowSvc, keyboardSvc, delegate) = makeCacheController()
         let spaceID = controller.spaceManager.spaces[0].id
         for windowID in [CGWindowID(101), 202, 303] {
@@ -1258,16 +1277,16 @@ struct SpaceControllerTests {
         windowSvc.capturedImages = [101: makeTestImage(), 202: makeTestImage(), 303: makeTestImage()]
 
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { controller.windowPreviews.count == 3 })
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { controller.windowPreviews.count == 3 })
         keyboardSvc.simulateEvent(.escape)
 
         let frontWindowID = try #require(controller.spaceManager.activeSpace.windows.first?.windowID)
         let mark = windowSvc.captureRequests.count
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { requestedIDs(windowSvc, since: mark).contains(frontWindowID) })
-        Thread.sleep(forTimeInterval: 0.2)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { requestedIDs(windowSvc, since: mark).contains(frontWindowID) })
+        try? await Task.sleep(for: .seconds(0.2))
         #expect(requestedIDs(windowSvc, since: mark) == [frontWindowID],
                 "Only the last active window should be re-captured")
         #expect(controller.windowPreviews.count == 3, "Cached previews must survive a partial refresh")
@@ -1277,7 +1296,7 @@ struct SpaceControllerTests {
     /// A preview cached at the old size setting is the wrong resolution for the new one:
     /// enlarged, it would be upscaled for as long as the window kept its title (KHA-1067).
     @Test("Changing the preview size recaptures cached previews at the new size")
-    func previewSizeChangeRecapturesCache() throws {
+    func previewSizeChangeRecapturesCache() async throws {
         let (controller, windowSvc, keyboardSvc, delegate) = makeCacheController()
         let spaceID = controller.spaceManager.spaces[0].id
         for windowID in [CGWindowID(101), 202, 303] {
@@ -1292,13 +1311,13 @@ struct SpaceControllerTests {
         controller.previewCaptureBudget = small
 
         controller.prewarmWindowPreviews()
-        #expect(waitUntil { controller.windowPreviews.count == 3 })
+        #expect(await waitUntil { controller.windowPreviews.count == 3 })
 
         controller.previewCaptureBudget = large
         let mark = windowSvc.captureRequests.count
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { requestedIDs(windowSvc, since: mark) == [101, 202, 303] },
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { requestedIDs(windowSvc, since: mark) == [101, 202, 303] },
                 "Every preview captured at the old size must be recaptured")
         #expect(windowSvc.captureBudgets.first == small)
         #expect(windowSvc.captureBudgets.dropFirst(mark).allSatisfy { $0 == large })
@@ -1306,7 +1325,7 @@ struct SpaceControllerTests {
     }
 
     @Test("A preview capture names the process each window is assigned to")
-    func previewCaptureNamesAssignedOwners() {
+    func previewCaptureNamesAssignedOwners() async {
         let (controller, windowSvc, _, _) = makeCacheController()
         let spaceID = controller.spaceManager.spaces[0].id
         controller.spaceManager.addWindow(
@@ -1317,11 +1336,11 @@ struct SpaceControllerTests {
 
         controller.prewarmWindowPreviews()
 
-        #expect(waitUntil { windowSvc.captureOwnerPIDs.first == [101: 42] })
+        #expect(await waitUntil { windowSvc.captureOwnerPIDs.first == [101: 42] })
     }
 
     @Test("An activation with nothing dirty captures nothing at all")
-    func fullyCachedActivationIssuesNoCapture() {
+    func fullyCachedActivationIssuesNoCapture() async {
         let (controller, windowSvc, keyboardSvc, delegate) = makeCacheController()
         let activeSpaceID = controller.spaceManager.spaces[0].id
         controller.spaceManager.addFixtureDesktop()
@@ -1338,8 +1357,8 @@ struct SpaceControllerTests {
         windowSvc.capturedImages = [101: makeTestImage(), 202: makeTestImage()]
 
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { controller.windowPreviews.count == 2 })
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { controller.windowPreviews.count == 2 })
         keyboardSvc.simulateEvent(.escape)
 
         // With the active space emptied there is no last-active window left to refresh.
@@ -1348,15 +1367,15 @@ struct SpaceControllerTests {
         let mark = windowSvc.captureRequests.count
 
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        Thread.sleep(forTimeInterval: 0.2)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        try? await Task.sleep(for: .seconds(0.2))
         #expect(windowSvc.captureRequests.count == mark, "A fully cached activation must not enumerate or capture")
         #expect(controller.windowPreviews[202] != nil)
         keyboardSvc.simulateEvent(.escape)
     }
 
     @Test("A title change forces a re-capture")
-    func titleChangeForcesRecapture() {
+    func titleChangeForcesRecapture() async {
         let (controller, windowSvc, keyboardSvc, delegate) = makeCacheController()
         let activeSpaceID = controller.spaceManager.spaces[0].id
         controller.spaceManager.addFixtureDesktop()
@@ -1373,21 +1392,21 @@ struct SpaceControllerTests {
         windowSvc.capturedImages = [101: makeTestImage(), 202: makeTestImage()]
 
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { controller.windowPreviews.count == 2 })
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { controller.windowPreviews.count == 2 })
         keyboardSvc.simulateEvent(.escape)
 
         controller.spaceManager.updateWindowTitle(windowID: 202, title: "Inbox (3)")
         let mark = windowSvc.captureRequests.count
 
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { requestedIDs(windowSvc, since: mark).contains(202) }, "A retitled window is stale")
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { requestedIDs(windowSvc, since: mark).contains(202) }, "A retitled window is stale")
         keyboardSvc.simulateEvent(.escape)
     }
 
     @Test("A resized window's preview is re-captured; an unchanged one is served from the cache")
-    func resizeMakesPreviewStale() {
+    func resizeMakesPreviewStale() async {
         let (controller, windowSvc, keyboardSvc, delegate) = makeCacheController()
         let activeSpaceID = controller.spaceManager.spaces[0].id
         controller.spaceManager.addFixtureDesktop()
@@ -1407,27 +1426,25 @@ struct SpaceControllerTests {
         windowSvc.capturedImages = [101: makeTestImage(), 202: makeTestImage(), 303: makeTestImage()]
 
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { controller.windowPreviews.count == 3 })
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { controller.windowPreviews.count == 3 })
         keyboardSvc.simulateEvent(.escape)
-        #expect(waitUntil { !controller.isSpaceManagerVisible })
+        #expect(await waitUntil { !controller.isSpaceManagerVisible })
 
-        DispatchQueue.main.sync {
-            controller.recordWindowSize(windowID: 202, size: CGSize(width: 1200, height: 600))
-            controller.recordWindowSize(windowID: 303, size: CGSize(width: 800.4, height: 600))
-        }
+        controller.recordWindowSize(windowID: 202, size: CGSize(width: 1200, height: 600))
+        controller.recordWindowSize(windowID: 303, size: CGSize(width: 800.4, height: 600))
         let mark = windowSvc.captureRequests.count
 
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { requestedIDs(windowSvc, since: mark).contains(202) }, "a resized window is stale")
-        Thread.sleep(forTimeInterval: 0.2)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { requestedIDs(windowSvc, since: mark).contains(202) }, "a resized window is stale")
+        try? await Task.sleep(for: .seconds(0.2))
         #expect(!requestedIDs(windowSvc, since: mark).contains(303), "a sub-point difference is not a resize")
         keyboardSvc.simulateEvent(.escape)
     }
 
     @Test("Age alone does not recapture a preview at an overlay open")
-    func ttlExpiryLeavesOpenAlone() {
+    func ttlExpiryLeavesOpenAlone() async {
         let clock = TestClock()
         let (controller, windowSvc, keyboardSvc, delegate) = makeCacheController(ttl: 60, clock: clock)
         let activeSpaceID = controller.spaceManager.spaces[0].id
@@ -1447,18 +1464,18 @@ struct SpaceControllerTests {
         windowSvc.capturedImages = [101: makeTestImage(), 202: makeTestImage(), 303: makeTestImage()]
 
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { controller.windowPreviews.count == 3 })
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { controller.windowPreviews.count == 3 })
         keyboardSvc.simulateEvent(.escape)
         let afterFirstOpen = windowSvc.captureRequests.count
 
         clock.advance(by: 61)
 
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
         // The front window is always recaptured; wait for it, so a TTL refresh would have queued.
-        #expect(waitUntil { windowSvc.captureRequests[afterFirstOpen...].flatMap { $0 }.contains(101) })
-        Thread.sleep(forTimeInterval: 0.3)
+        #expect(await waitUntil { windowSvc.captureRequests[afterFirstOpen...].flatMap { $0 }.contains(101) })
+        try? await Task.sleep(for: .seconds(0.3))
         let requested = windowSvc.captureRequests[afterFirstOpen...].flatMap { $0 }
         // 178 of 216 such captures replaced a card after the reveal, 8 of them visibly (KHA-1114).
         #expect(!requested.contains(303), "an expired preview swaps in after the reveal: \(requested)")
@@ -1467,7 +1484,7 @@ struct SpaceControllerTests {
     }
 
     @Test("An expired preview stays visible until a valid arrival refresh replaces it")
-    func expiredPreviewUsesStaleWhileRevalidate() throws {
+    func expiredPreviewUsesStaleWhileRevalidate() async throws {
         let clock = TestClock()
         let (controller, windowSvc, keyboardSvc, delegate) = makeCacheController(ttl: 60, clock: clock)
         let activeSpaceID = controller.spaceManager.spaces[0].id
@@ -1488,15 +1505,15 @@ struct SpaceControllerTests {
         let staleImage = makeTestImage()
         windowSvc.capturedImages = [101: staleImage, 202: staleImage]
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { controller.windowPreviews[202] === staleImage })
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { controller.windowPreviews[202] === staleImage })
         keyboardSvc.simulateEvent(.escape)
 
         clock.advance(by: 61)
         windowSvc.capturedImages = [101: makeTestImage(), 202: makeBlankWindowCaptureImage()]
         let expiredMark = windowSvc.captureRequests.count
-        DispatchQueue.main.sync { _ = controller.desktopDidChange() }
-        #expect(waitUntil { requestedIDs(windowSvc, since: expiredMark).contains(202) })
+        _ = controller.desktopDidChange()
+        #expect(await waitUntil { requestedIDs(windowSvc, since: expiredMark).contains(202) })
         #expect(controller.windowPreviews[202] === staleImage,
                 "A corrupt refresh must not evict the last good preview")
 
@@ -1504,14 +1521,14 @@ struct SpaceControllerTests {
         windowSvc.capturedImages = [101: makeTestImage(), 202: refreshedImage]
         // The blank capture may still be in flight, and a request for a window being captured is
         // dropped, so arrive again until one is taken.
-        #expect(waitUntil {
-            DispatchQueue.main.sync { _ = controller.desktopDidChange() }
+        #expect(await waitUntil {
+            _ = controller.desktopDidChange()
             return controller.windowPreviews[202] === refreshedImage
         }, "A failed refresh must leave the stale preview eligible for retry")
     }
 
     @Test("The all-previews policy re-captures every window")
-    func allPolicyCapturesEveryWindow() {
+    func allPolicyCapturesEveryWindow() async {
         let (controller, windowSvc, keyboardSvc, delegate) = makeCacheController(policy: .all)
         let spaceID = controller.spaceManager.spaces[0].id
         for windowID in [CGWindowID(101), 202, 303] {
@@ -1523,19 +1540,19 @@ struct SpaceControllerTests {
         windowSvc.capturedImages = [101: makeTestImage(), 202: makeTestImage(), 303: makeTestImage()]
 
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { controller.windowPreviews.count == 3 })
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { controller.windowPreviews.count == 3 })
         keyboardSvc.simulateEvent(.escape)
         let mark = windowSvc.captureRequests.count
 
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { requestedIDs(windowSvc, since: mark) == [101, 202, 303] })
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { requestedIDs(windowSvc, since: mark) == [101, 202, 303] })
         keyboardSvc.simulateEvent(.escape)
     }
 
     @Test("An overlay captures the selected card first, then its stage, then other stages")
-    func capturesInPriorityOrder() throws {
+    func capturesInPriorityOrder() async throws {
         let (controller, windowSvc, keyboardSvc, delegate) = makeCacheController(policy: .all)
         let activeSpaceID = controller.spaceManager.spaces[0].id
         controller.spaceManager.addFixtureDesktop()
@@ -1554,8 +1571,8 @@ struct SpaceControllerTests {
         windowSvc.capturedImages = [101: makeTestImage(), 202: makeTestImage(), 303: makeTestImage(), 909: makeTestImage()]
 
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { windowSvc.captureRequests.flatMap { $0 }.count == 4 })
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { windowSvc.captureRequests.flatMap { $0 }.count == 4 })
         let selected = try #require(controller.overlaySpaceManager.spaces[controller.selectedSpaceIndex]
             .windows[safe: controller.selectedWindowIndex]?.windowID)
         // The window in use at the press goes first, on its own; then the rest by priority.
@@ -1567,7 +1584,7 @@ struct SpaceControllerTests {
     }
 
     @Test("Only the front window is captured before the reveal; the rest wait for it")
-    func capturesWaitForOverlayReveal() {
+    func capturesWaitForOverlayReveal() async {
         let (controller, windowSvc, keyboardSvc, delegate) = makeCacheController()
         let spaceID = controller.spaceManager.spaces[0].id
         for windowID in [CGWindowID(101), 202] {
@@ -1582,8 +1599,8 @@ struct SpaceControllerTests {
         delegate.onOverlayOpened = { requestedAtReveal.set(Set(windowSvc.captureRequests.flatMap { $0 })) }
 
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { controller.windowPreviews.count == 2 })
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { controller.windowPreviews.count == 2 })
 
         // The window in use when the shortcut was pressed can only be captured now: focus has
         // not left it, so no background capture has seen its current content.
@@ -2170,7 +2187,7 @@ struct SpaceControllerTests {
     }
 
     @Test("Close keeps the selected window until its destruction notification")
-    func closeSelectedWindow() {
+    func closeSelectedWindow() async {
         let (controller, windowService, keyboardService) = makeController()
         let delegate = PreviewRefreshDelegate()
         controller.delegate = delegate
@@ -2185,7 +2202,7 @@ struct SpaceControllerTests {
         )
 
         keyboardService.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
         #expect(controller.selectedWindowIndex == 1)
         keyboardService.simulateEvent(.closeSelectedWindow)
 
@@ -2201,8 +2218,8 @@ struct SpaceControllerTests {
         #expect(controller.spaceManager.activeSpace.windows.map(\.windowID) == [101])
         #expect(controller.overlaySpaceManager.activeSpace.windows.map(\.windowID) == [101])
         #expect(controller.selectedWindowIndex == 0)
-        #expect(delegate.overlayUpdated.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { delegate.overlayWindowIDSets.last == [101] })
+        #expect(await delegate.overlayUpdated.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { delegate.overlayWindowIDSets.last == [101] })
     }
 
     @Test("Close does nothing when the space has no windows")
@@ -2349,7 +2366,7 @@ struct SpaceControllerTests {
     }
 
     @Test("A quit app's windows leave the open overlay and pull the selection back in range")
-    func liveWindowRemovalRefreshesOpenOverlay() {
+    func liveWindowRemovalRefreshesOpenOverlay() async {
         let (controller, _, keyboardService) = makeController()
         let delegate = PreviewRefreshDelegate()
         controller.delegate = delegate
@@ -2370,13 +2387,13 @@ struct SpaceControllerTests {
         keyboardService.simulateEvent(.nextWindow)
         #expect(controller.selectedWindowIndex == 2)
         // The refresh is for an overlay on screen; before the reveal there is nothing to redraw.
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
 
         _ = controller.spaceManager.makeWindowsDormant(forOwnerPID: 22)
         controller.handleLiveWindowsRemoved()
 
         #expect(controller.selectedWindowIndex == 0)
-        #expect(delegate.overlayUpdated.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayUpdated.signalled(by: .now() + livenessTimeout) == .success)
     }
 
     @Test("Removing the last window leaves the selection at zero rather than negative")
@@ -3362,7 +3379,7 @@ struct SpaceControllerTests {
     }
 
     @Test("Window previews persist for hidden windows")
-    func previewPersistsWhenHidden() {
+    func previewPersistsWhenHidden() async {
         let (controller, windowSvc, keyboardSvc) = makeController()
         let delegate = PreviewRefreshDelegate()
         controller.delegate = delegate
@@ -3376,15 +3393,15 @@ struct SpaceControllerTests {
         // First overlay open — both windows capturable
         windowSvc.capturedImages = [101: testImage, 202: testImage]
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { controller.windowPreviews[101] != nil })
-        #expect(waitUntil { controller.windowPreviews[202] != nil })
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { controller.windowPreviews[101] != nil })
+        #expect(await waitUntil { controller.windowPreviews[202] != nil })
         keyboardSvc.simulateEvent(.escape)
 
         // Second overlay open — window 202 is hidden (capture returns nil)
         windowSvc.capturedImages = [101: testImage]  // 202 no longer capturable
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
 
         // Window 202 should still have its previous preview
         #expect(controller.windowPreviews[101] != nil)
@@ -3393,7 +3410,7 @@ struct SpaceControllerTests {
     }
 
     @Test("Stale window previews are cleaned up")
-    func previewCleanup() {
+    func previewCleanup() async {
         let (controller, windowSvc, keyboardSvc) = makeController()
         let delegate = PreviewRefreshDelegate()
         controller.delegate = delegate
@@ -3405,8 +3422,8 @@ struct SpaceControllerTests {
 
         // Open overlay to populate previews
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
-        #expect(waitUntil { controller.windowPreviews[101] != nil })
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
+        #expect(await waitUntil { controller.windowPreviews[101] != nil })
         keyboardSvc.simulateEvent(.escape)
 
         // Remove window from space
@@ -3414,7 +3431,7 @@ struct SpaceControllerTests {
 
         // Open overlay again — stale preview should be cleaned up
         keyboardSvc.simulateEvent(.cmdTabHold)
-        #expect(delegate.overlayOpened.wait(timeout: .now() + livenessTimeout) == .success)
+        #expect(await delegate.overlayOpened.signalled(by: .now() + livenessTimeout) == .success)
         #expect(controller.windowPreviews[101] == nil, "Preview for removed window should be cleaned up")
         keyboardSvc.simulateEvent(.escape)
     }
