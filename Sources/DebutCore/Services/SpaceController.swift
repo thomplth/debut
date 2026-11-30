@@ -672,6 +672,7 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
         var revision: UInt
     }
     private var pendingFocusDelivery: PendingFocusDelivery?
+    private let focusDeliveryRaise = FocusDeliveryRaise()
     private var focusDeliveryRevision: UInt = 0
     private let focusDeliveryProbe: FocusDeliveryProbe?
     private let focusDeliveryVerificationDelay: TimeInterval
@@ -1253,7 +1254,9 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
         // app, so nothing here waits for the app's answer. The verification readback still
         // records what arrived (KHA-856).
         let reportsDelivery = command != .general && window.ownerPID != nil
-        windowService.raiseWindowDeferred(windowID: windowID) { [diag] raised in
+        let deliveryRevision = focusDeliveryRevision
+        windowService.raiseWindowDeferred(windowID: windowID) { [weak self, diag] raised in
+            self?.focusDeliveryRaiseReturned(revision: deliveryRevision)
             guard reportsDelivery else { return }
             var details = Self.focusDeliveryActionDetails(activation, raiseAccepted: raised)
             details.merge([
@@ -1398,6 +1401,12 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
         scheduleFocusDeliveryVerification(revision: focusDeliveryRevision)
     }
 
+    private func focusDeliveryRaiseReturned(revision: UInt) {
+        if focusDeliveryRaise.markReturnedFindingVerificationDeferred(revision: revision) {
+            scheduleFocusDeliveryVerification(revision: revision)
+        }
+    }
+
     private func scheduleFocusDeliveryVerification(revision: UInt) {
         DispatchQueue.main.asyncAfter(deadline: .now() + focusDeliveryVerificationDelay) {
             [weak self] in
@@ -1413,18 +1422,23 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
     func verifyPendingFocusDelivery() -> Bool {
         guard let request = pendingFocusDelivery else { return false }
         let revision = request.revision
+        // Apps such as Mail take ~280 ms to handle the raise and reorder their windows only then.
+        // Reading the order before that saw the old window, resent the raise behind the first
+        // one in the app's queue and reported a switch that landed as failed (KHA-1453).
+        guard focusDeliveryRaise.hasReturnedElseDeferVerification(revision: revision) else { return true }
+        let ownerPID = request.ownerPID
         if let focusDeliveryProbe {
-            focusDeliveryProbe(request.ownerPID) { [weak self] frontmostPID, focusedWindowID in
+            focusDeliveryProbe(ownerPID) { [weak self] frontmostPID, focusedWindowID in
                 guard let self else { return }
                 self.finishFocusDeliveryVerification(
                     revision: revision,
                     frontmostPID: frontmostPID,
                     focusedWindowID: focusedWindowID,
-                    observation: self.windowService.focusObservation(ownerPID: request.ownerPID)
+                    observation: self.windowService.focusObservation(ownerPID: ownerPID)
                 )
             }
         } else {
-            let observation = windowService.focusObservation(ownerPID: request.ownerPID)
+            let observation = windowService.focusObservation(ownerPID: ownerPID)
             finishFocusDeliveryVerification(
                 revision: revision,
                 frontmostPID: observation.frontmostApplicationPID,
@@ -1541,7 +1555,8 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
             focusRequest = (windowID: request.windowID, ownerPID: request.ownerPID, at: clock())
             scheduleFrontVerification(windowID: request.windowID, ownerPID: request.ownerPID)
         }
-        windowService.raiseWindowDeferred(windowID: request.windowID) { [diag] raised in
+        windowService.raiseWindowDeferred(windowID: request.windowID) { [weak self, diag] raised in
+            self?.focusDeliveryRaiseReturned(revision: request.revision)
             var details = Self.focusDeliveryActionDetails(activation, raiseAccepted: raised)
             details.merge([
                 "attempt": "\(request.attempt)",
@@ -4718,5 +4733,28 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
             "requested": "\(requested)",
             "removed": "false",
         ])
+    }
+}
+
+/// Raises complete on the Accessibility raise queue while the delivery they belong to is read on
+/// the controller's thread, so the two meet only here.
+private final class FocusDeliveryRaise: @unchecked Sendable {
+    private let lock = NSLock()
+    private var returnedRevision: UInt?
+    private var verificationDueRevision: UInt?
+
+    func hasReturnedElseDeferVerification(revision: UInt) -> Bool {
+        lock.withLock {
+            if returnedRevision == revision { return true }
+            verificationDueRevision = revision
+            return false
+        }
+    }
+
+    func markReturnedFindingVerificationDeferred(revision: UInt) -> Bool {
+        lock.withLock {
+            returnedRevision = revision
+            return verificationDueRevision == revision
+        }
     }
 }

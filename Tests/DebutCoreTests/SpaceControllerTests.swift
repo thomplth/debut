@@ -2507,6 +2507,40 @@ struct SpaceControllerTests {
         #expect(windowService.frontedWindows.map(\.windowID) == [202, 202, 101])
     }
 
+    @Test("A same-app switch is not resent while the app is still handling the first raise")
+    func sameAppSwitchWaitsForTheRaiseBeforeResending() {
+        let windowService = MockWindowService()
+        windowService.visibleFrontWindowID = 101
+        windowService.holdsDeferredRaises = true
+        let keyboardService = MockKeyboardService()
+        let controller = SpaceController(
+            windowService: windowService,
+            keyboardService: keyboardService,
+            focusedWindowSnapshotProvider: { .unfocused },
+            focusDeliveryProbe: { _, completion in completion(82_266, nil) },
+            focusDeliveryVerificationDelay: 60
+        )
+        let spaceID = controller.spaceManager.activeSpaceID
+        for windowID in [CGWindowID(101), 202] {
+            controller.spaceManager.addWindow(
+                SpaceWindow(windowID: windowID, ownerBundleID: "com.apple.mail",
+                            ownerName: "Mail", windowTitle: "Mail \(windowID)", ownerPID: 82_266),
+                toSpaceID: spaceID
+            )
+        }
+
+        keyboardService.simulateEvent(.cmdTabTap)
+        #expect(controller.verifyPendingFocusDelivery())
+        #expect(windowService.frontedWindows.map(\.windowID) == [202])
+
+        windowService.visibleFrontWindowID = 202
+        windowService.runHeldRaises()
+        #expect(controller.verifyPendingFocusDelivery())
+        #expect(!controller.verifyPendingFocusDelivery())
+        #expect(windowService.frontedWindows.map(\.windowID) == [202])
+        #expect(controller.spaceManager.activeSpace.windows.first?.windowID == 202)
+    }
+
     @Test("A visibly front app window wins over a stale Accessibility focus answer")
     func visibleAppWindowConfirmsDespiteStaleAccessibilityFocus() {
         let windowService = MockWindowService()
