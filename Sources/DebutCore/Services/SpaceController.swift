@@ -652,6 +652,7 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
         applicationRelocationWindowIDs.union(followingWindowMove.map { [$0.windowID] } ?? [])
     }
     var applicationRelocationWindowIDs: Set<CGWindowID> = []
+    var applicationRevealCompanions: (windowIDs: Set<CGWindowID>, at: Date)?
     public var applicationShortcuts: [ApplicationShortcut] = []
     public var applications: any ApplicationControlling = WorkspaceApplicationControl()
 
@@ -1999,10 +2000,29 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
         return request.windowID
     }
 
+    // finishReveal raises the app's other windows here, and apps such as Mail report focus on
+    // each. Recording those put every Mail window ahead of Dia, so Command-Tab after Option-E
+    // stayed in Mail (KHA-1450).
+    private func isApplicationRevealCompanion(_ windowID: CGWindowID) -> Bool {
+        guard let companions = applicationRevealCompanions else { return false }
+        guard clock().timeIntervalSince(companions.at) < Self.focusRequestFailsafe else {
+            applicationRevealCompanions = nil
+            return false
+        }
+        return companions.windowIDs.contains(windowID)
+    }
+
     public func recordWindowActivation(
         windowID reportedWindowID: CGWindowID,
         evidence: WindowActivationEvidence = .observed
     ) {
+        if isApplicationRevealCompanion(reportedWindowID) {
+            diag.report("window_activation_ignored", details: [
+                "reason": "application_reveal_companion",
+                "windowID": "\(reportedWindowID)",
+            ])
+            return
+        }
         let windowID = creditedActivation(of: reportedWindowID)
         if evidence == .inferredFromWindowOrder,
            let acceptedWindowID = focusedWindowID,

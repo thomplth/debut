@@ -104,6 +104,22 @@ struct ApplicationShortcutTests {
         #expect(windows.trackedRaisedWindowIDs.contains(204))
     }
 
+    @Test("The app's other windows a reveal raises stay behind the window used before it, so the next switch returns there")
+    func raisedWindowsKeepTheirPlaceInTheSwitchOrder() {
+        let (controller, _, _, _) = fixture(windows: [(201, 0), (202, 0), (203, 0)])
+        controller.spaceManager.addWindow(
+            SpaceWindow(windowID: 301, ownerBundleID: "com.test.Browser", ownerName: "Browser",
+                        windowTitle: "Page", ownerPID: 77, lastActivatedAt: Date().addingTimeInterval(1)),
+            toSpaceID: controller.spaceManager.spaces[0].id
+        )
+        controller.spaceManager.bringWindowToFront(windowID: 301, inSpaceID: controller.spaceManager.spaces[0].id)
+        controller.handleKeyEvent(.toggleApplication(controller.applicationShortcuts[0].id))
+        for reported: CGWindowID in [202, 203, 202, 201] {
+            controller.recordWindowActivation(windowID: reported)
+        }
+        #expect(controller.spaceManager.spaces[0].windows.map(\.windowID) == [201, 301, 202, 203])
+    }
+
     @Test("All windows stays on the current desktop when the app has a window here, even if another was used more recently")
     func allWindowsPrefersCurrentDesktop() {
         let (controller, windows, spaces, _) = fixture(windows: [(201, 1), (202, 0), (203, 2)])

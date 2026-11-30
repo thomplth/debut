@@ -92,8 +92,11 @@ extension SpaceController {
     private func finishReveal(_ reveal: ApplicationReveal) {
         guard let destinationID = spaceManager.spaceContainingWindow(windowID: reveal.focusWindowID)
         else { return }
-        for windowID in reveal.raisedWindowIDs
-        where spaceManager.spaceContainingWindow(windowID: windowID) == destinationID {
+        let companions = reveal.raisedWindowIDs.filter {
+            $0 != reveal.focusWindowID && spaceManager.spaceContainingWindow(windowID: $0) == destinationID
+        }
+        applicationRevealCompanions = (Set(companions), clock())
+        for windowID in companions {
             _ = windowService.raiseTrackedWindow(windowID: windowID)
         }
         switchToSpace(id: destinationID, raiseWindowID: reveal.focusWindowID,
