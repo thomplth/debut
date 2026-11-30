@@ -123,14 +123,17 @@ public enum ApplicationToggle: Sendable, Equatable {
     case ignore
     case open
     case hide(pid: pid_t)
+    case sendBehind(GlobalWindowEntry)
     case openNewWindow(pid: pid_t)
     case reveal(ApplicationReveal)
 
     /// - Parameter windows: The application's tracked windows, most recently used first.
+    /// - Parameter previousWindow: Another app's most recent window on the current desktop.
     public static func plan(
         _ shortcut: ApplicationShortcut,
         target: ApplicationShortcutTarget?,
         windows: [GlobalWindowEntry],
+        previousWindow: GlobalWindowEntry? = nil,
         activeSpaceID: UUID,
         isExcluded: Bool,
         canMoveWindows: Bool
@@ -142,7 +145,12 @@ public enum ApplicationToggle: Sendable, Equatable {
         // would make the first press do nothing visible.
         let isInView = target.isActive && !target.isHidden
             && (isExcluded || windows.isEmpty || windows.contains { $0.spaceID == activeSpaceID })
-        if isInView, !shortcut.onlyShow { return .hide(pid: target.pid) }
+        if isInView, !shortcut.onlyShow {
+            // Unhiding brings back every window of the app, so a hidden app can never show only
+            // its last used window. Last used window leaves the app unhidden behind instead.
+            if shortcut.windows == .lastUsed, let previousWindow { return .sendBehind(previousWindow) }
+            return .hide(pid: target.pid)
+        }
         if shortcut.onlyHide { return .ignore }
         if isExcluded { return .open }
         guard let mostRecent = windows.first else {

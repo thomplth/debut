@@ -142,6 +142,39 @@ struct ApplicationShortcutTests {
         #expect(windows.frontedWindows.last == FrontWindowRequest(windowID: 201, ownerPID: Self.pid))
     }
 
+    @Test("Last used window puts the frontmost app away by returning to the previous app's window, never hiding it")
+    func lastUsedSendsBehindInsteadOfHiding() {
+        let shortcut = ApplicationShortcut(bundleID: Self.bundleID, appName: "Editor", appPath: "",
+                                           windows: .lastUsed)
+        let (controller, windows, spaces, applications) = fixture(
+            shortcut,
+            windows: [(201, 0), (202, 0)],
+            target: ApplicationShortcutTarget(pid: Self.pid, isActive: true, isHidden: false)
+        )
+        controller.spaceManager.addWindow(
+            SpaceWindow(windowID: 301, ownerBundleID: "com.test.Browser", ownerName: "Browser",
+                        windowTitle: "Page", ownerPID: 77, lastActivatedAt: Date().addingTimeInterval(-10)),
+            toSpaceID: controller.spaceManager.spaces[0].id
+        )
+        controller.handleKeyEvent(.toggleApplication(shortcut.id))
+        #expect(applications.calls.isEmpty)
+        #expect(spaces.switchRequests.isEmpty)
+        #expect(windows.frontedWindows.last == FrontWindowRequest(windowID: 301, ownerPID: 77))
+    }
+
+    @Test("Last used window still hides the app when no other app has a window on this desktop")
+    func lastUsedHidesWithoutAnotherApp() {
+        let shortcut = ApplicationShortcut(bundleID: Self.bundleID, appName: "Editor", appPath: "",
+                                           windows: .lastUsed)
+        let (controller, _, _, applications) = fixture(
+            shortcut,
+            windows: [(201, 0)],
+            target: ApplicationShortcutTarget(pid: Self.pid, isActive: true, isHidden: false)
+        )
+        controller.handleKeyEvent(.toggleApplication(shortcut.id))
+        #expect(applications.calls == ["hide \(Self.pid)"])
+    }
+
     @Test("Last used window moves only the most recent window when moving windows here")
     func lastUsedMovesOneWindow() {
         let shortcut = ApplicationShortcut(bundleID: Self.bundleID, appName: "Editor", appPath: "",

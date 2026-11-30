@@ -17,6 +17,11 @@ extension SpaceController {
             shortcut,
             target: target,
             windows: windows,
+            previousWindow: target.flatMap { target in
+                spaceManager.globalWindowOrder().first {
+                    $0.spaceID == spaceManager.activeSpaceID && $0.window.ownerPID != target.pid
+                }
+            },
             activeSpaceID: spaceManager.activeSpaceID,
             isExcluded: excludedBundleIDs.contains(shortcut.bundleID),
             canMoveWindows: spaceSwitcher?.canMoveWindows == true
@@ -38,6 +43,9 @@ extension SpaceController {
             applications.open(bundleID: shortcut.bundleID, path: shortcut.appPath)
         case .hide(let pid):
             applications.hide(pid: pid)
+        case .sendBehind(let previous):
+            switchToSpace(id: previous.spaceID, raiseWindowID: previous.window.windowID,
+                          trigger: .applicationShortcut)
         case .openNewWindow(let pid):
             // Sent first, so the window exists before the open's reopen event can make another.
             applications.sendNewWindowShortcut(pid: pid)
@@ -108,6 +116,7 @@ extension SpaceController {
         case .ignore: "ignore"
         case .open: "open"
         case .hide: "hide"
+        case .sendBehind: "send_behind"
         case .openNewWindow: "open_new_window"
         case .reveal(let reveal):
             "reveal(moved=\(reveal.relocatedWindowIDs.count),raised=\(reveal.raisedWindowIDs.count))"
