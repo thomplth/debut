@@ -100,9 +100,7 @@ and the complete gesture stream remains native rather than changing ownership mi
 unsupported synthetic switching is passed through rather than swallowed.
 
 An app shortcut launches its app when it is not running and hides it when it is frontmost with
-a window on the current desktop. With Last used window it instead focuses the most recent
-window of another app on that desktop, hiding only when there is none, because showing a hidden
-app brings back all of its windows. Otherwise it unhides the app and focuses a window: with All
+a window on the current desktop. Otherwise it unhides the app and focuses a window: with All
 windows, its most recent window on the current desktop, falling back to its most recent window
 anywhere; with Last used window, its most recent window wherever that is. A window on another
 desktop is reached with Debut's own desktop switch, which is instant while faster desktop
