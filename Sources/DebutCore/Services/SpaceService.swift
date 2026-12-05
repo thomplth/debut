@@ -147,6 +147,29 @@ public enum FrontProcessManagement {
         windowID: CGWindowID,
         ownerPID: pid_t
     ) -> FrontWindowDeliveryTrace {
+        let fronted = frontProcessWithTrace(windowID: windowID, ownerPID: ownerPID)
+        guard let pending = fronted.pendingKeyWindow else { return fronted }
+        let keyStatus: Int32? = switch makeKey(pending) {
+        case .posted(let status): status
+        case .superseded, .unavailable: nil
+        }
+        return FrontWindowDeliveryTrace(
+            accepted: fronted.accepted,
+            processSerialNumberStatus: fronted.processSerialNumberStatus,
+            frontRequestStatus: fronted.frontRequestStatus,
+            keyWindowEventStatus: keyStatus,
+            frontProcessSymbolResolved: fronted.frontProcessSymbolResolved,
+            processSerialNumberSymbolResolved: fronted.processSerialNumberSymbolResolved,
+            keyWindowEventSymbolResolved: fronted.keyWindowEventSymbolResolved
+        )
+    }
+
+    /// Fronts `windowID`'s process without making the window key; the trace carries the request
+    /// that `makeKey` spends once the window has been raised.
+    public static func frontProcessWithTrace(
+        windowID: CGWindowID,
+        ownerPID: pid_t
+    ) -> FrontWindowDeliveryTrace {
         let readiness = readiness
         guard let slpsSetFrontProcessWithOptions, let getProcessForPID else {
             return FrontWindowDeliveryTrace(
@@ -184,30 +207,40 @@ public enum FrontProcessManagement {
                 keyWindowEventSymbolResolved: readiness.eventRecordPostResolved
             )
         }
-        let keyStatus = makeKeyWindow(windowID: windowID, of: &psn)
         return FrontWindowDeliveryTrace(
             accepted: true,
             processSerialNumberStatus: processStatus,
             frontRequestStatus: frontStatus.rawValue,
-            keyWindowEventStatus: keyStatus?.rawValue,
+            keyWindowEventStatus: nil,
             frontProcessSymbolResolved: readiness.frontProcessResolved,
             processSerialNumberSymbolResolved: readiness.processSerialNumberResolved,
-            keyWindowEventSymbolResolved: readiness.eventRecordPostResolved
+            keyWindowEventSymbolResolved: readiness.eventRecordPostResolved,
+            pendingKeyWindow: KeyWindowRequest(
+                windowID: windowID,
+                ownerPID: ownerPID,
+                frontRequest: frontRequests.next()
+            )
         )
     }
+
+    static let frontRequests = FrontRequestSequence()
 
     /// Fronting a process does not decide which of its windows holds the keyboard, and naming the
     /// window in the front request is not enough on its own — measured on macOS 26.5 by
     /// alt-tab-macos, the front call alone leaves the app's previous window key, which reads to
     /// the user as the switch having done nothing. Posting the event a click on the window would
     /// have produced is what moves the keyboard, and the app answers nothing either way.
-    private static func makeKeyWindow(
-        windowID: CGWindowID,
-        of psn: inout ProcessSerialNumber
-    ) -> CGError? {
-        guard let slpsPostEventRecordTo else { return nil }
-        var record = keyWindowEventRecord(for: windowID)
-        return slpsPostEventRecordTo(&psn, &record)
+    ///
+    /// Mail spends ~330ms re-tinting its toolbar once a window becomes key, and an Accessibility
+    /// raise sent after this event waits behind that work before the window comes forward. Send
+    /// the raise first.
+    public static func makeKey(_ request: KeyWindowRequest) -> KeyWindowDelivery {
+        guard frontRequests.isLatest(request.frontRequest) else { return .superseded }
+        guard let slpsPostEventRecordTo, let getProcessForPID else { return .unavailable }
+        var psn = ProcessSerialNumber()
+        guard getProcessForPID(request.ownerPID, &psn) == noErr else { return .unavailable }
+        var record = keyWindowEventRecord(for: request.windowID)
+        return .posted(status: slpsPostEventRecordTo(&psn, &record).rawValue)
     }
 
     /// The `CGSEventRecord` a left click on `windowID` would have produced.

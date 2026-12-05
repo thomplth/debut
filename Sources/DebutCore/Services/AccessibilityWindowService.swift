@@ -96,6 +96,7 @@ public final class AccessibilityWindowService: WindowService, @unchecked Sendabl
     /// already holds one per armed window, so wiring this turns a raise from a walk of every
     /// running app's window list into a dictionary read.
     public var windowElementResolver: ((CGWindowID) -> AXUIElement?)?
+    var makeKeyWindow: @Sendable (KeyWindowRequest) -> KeyWindowDelivery = FrontProcessManagement.makeKey
 
     /// Replaces the running-app scan in tests. Production leaves this nil.
     var elementScanOverride: ((CGWindowID) -> AXUIElement?)?
@@ -202,6 +203,13 @@ public final class AccessibilityWindowService: WindowService, @unchecked Sendabl
         ownerPID: pid_t
     ) -> FrontWindowDeliveryTrace {
         FrontProcessManagement.frontWithTrace(windowID: windowID, ownerPID: ownerPID)
+    }
+
+    public func frontProcessWithTrace(
+        windowID: CGWindowID,
+        ownerPID: pid_t
+    ) -> FrontWindowDeliveryTrace {
+        FrontProcessManagement.frontProcessWithTrace(windowID: windowID, ownerPID: ownerPID)
     }
 
     public func frontmostApplicationPID() -> pid_t? {
@@ -1398,21 +1406,31 @@ public final class AccessibilityWindowService: WindowService, @unchecked Sendabl
         windowID: CGWindowID,
         completion: @escaping @Sendable (Bool) -> Void
     ) {
+        raiseWindowDeferred(windowID: windowID, thenMakingKey: nil) { raised, _ in
+            completion(raised)
+        }
+    }
+
+    public func raiseWindowDeferred(
+        windowID: CGWindowID,
+        thenMakingKey request: KeyWindowRequest?,
+        completion: @escaping @Sendable (Bool, KeyWindowDelivery?) -> Void
+    ) {
+        let makeKey = makeKeyWindow
         if Self.isOwnWindow(windowID) {
-            completion(raiseWindow(windowID: windowID))
+            let raised = raiseWindow(windowID: windowID)
+            completion(raised, request.map(makeKey))
             return
         }
         let tracked = windowElementResolver?(windowID)
         let scans = tracked == nil && elementScanOverride == nil
         let element = UncheckedSendableElement(element: tracked ?? elementScanOverride?(windowID))
         raiseQueue.async { [weak self] in
-            guard let axWindow = element.element
-                    ?? (scans ? self?.axWindowElement(for: windowID, excludingOwnProcess: true) : nil)
-            else {
-                completion(false)
-                return
-            }
-            completion(AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString) == .success)
+            let raised = (element.element
+                ?? (scans ? self?.axWindowElement(for: windowID, excludingOwnProcess: true) : nil))
+                .map { AXUIElementPerformAction($0, kAXRaiseAction as CFString) == .success }
+                ?? false
+            completion(raised, request.map(makeKey))
         }
     }
 

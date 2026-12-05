@@ -2798,12 +2798,14 @@ struct SpaceControllerTests {
 
         #expect(windowService.frontedWindows.map(\.windowID) == [202])
         #expect(windowService.raisedWindowIDs.isEmpty)
+        #expect(windowService.keyedWindowIDs.isEmpty)
         #expect(windowService.focusObservationCount == 0)
 
         windowService.runHeldRaises()
         reporter.flush()
 
         #expect(windowService.raisedWindowIDs == [202])
+        #expect(windowService.keyedWindowIDs == [202])
         let data = try Data(contentsOf: directory.appendingPathComponent("diagnostic.json"))
         let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         let events = try #require(object["events"] as? [[String: String]])
@@ -2813,6 +2815,38 @@ struct SpaceControllerTests {
         #expect(action["frontRequestStatus"] == "0")
         #expect(action["keyWindowEventStatus"] == "0")
         #expect(action["raiseAccepted"] == "true")
+    }
+
+    @Test("A front request overtaken before its raise runs never makes its window key")
+    func supersededKeyWindowRequestIsDropped() {
+        let windowService = MockWindowService()
+        let keyboardService = MockKeyboardService()
+        let controller = SpaceController(
+            windowService: windowService,
+            keyboardService: keyboardService,
+            focusedWindowSnapshotProvider: { .unfocused },
+            focusDeliveryVerificationDelay: 60
+        )
+        let spaceID = controller.spaceManager.activeSpaceID
+        controller.spaceManager.addWindow(
+            SpaceWindow(windowID: 101, ownerBundleID: "com.apple.mail",
+                        ownerName: "Mail", windowTitle: "Inbox", ownerPID: 301),
+            toSpaceID: spaceID
+        )
+        controller.spaceManager.addWindow(
+            SpaceWindow(windowID: 202, ownerBundleID: "company.thebrowser.dia",
+                        ownerName: "Dia", windowTitle: "Browser", ownerPID: 302),
+            toSpaceID: spaceID
+        )
+
+        windowService.holdsDeferredRaises = true
+        keyboardService.simulateEvent(.cmdTabTap)
+        keyboardService.simulateEvent(.cmdTabTap)
+        windowService.runHeldRaises()
+
+        #expect(windowService.frontedWindows.count == 2)
+        #expect(windowService.raisedWindowIDs.count == 2)
+        #expect(windowService.keyedWindowIDs == [windowService.frontedWindows[1].windowID])
     }
 
     /// Cross-application switching has the same optimistic-write failure. Its existing PID

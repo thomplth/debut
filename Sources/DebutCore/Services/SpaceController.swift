@@ -1196,13 +1196,17 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
     }
 
     private func focusSystemAttention(windowID: CGWindowID, ownerPID: pid_t) {
-        let fronted = windowService.frontWindow(windowID: windowID, ownerPID: ownerPID)
+        let trace = windowService.frontProcessWithTrace(windowID: windowID, ownerPID: ownerPID)
+        let fronted = trace.accepted
         if fronted {
             scheduleFrontVerification(windowID: windowID, ownerPID: ownerPID)
         } else {
             _ = windowService.activateApp(pid: ownerPID)
         }
-        windowService.raiseWindowDeferred(windowID: windowID) { _ in }
+        windowService.raiseWindowDeferred(
+            windowID: windowID,
+            thenMakingKey: trace.pendingKeyWindow
+        ) { _, _ in }
         diag.report("overlay_action_attention_focused", details: [
             "windowID": "\(windowID)",
             "ownerPID": "\(ownerPID)",
@@ -1255,10 +1259,15 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
         // records what arrived (KHA-856).
         let reportsDelivery = command != .general && window.ownerPID != nil
         let deliveryRevision = focusDeliveryRevision
-        windowService.raiseWindowDeferred(windowID: windowID) { [weak self, diag] raised in
+        windowService.raiseWindowDeferred(
+            windowID: windowID,
+            thenMakingKey: activation.windowServerTrace?.pendingKeyWindow
+        ) { [weak self, diag] raised, keyDelivery in
             self?.focusDeliveryRaiseReturned(revision: deliveryRevision)
             guard reportsDelivery else { return }
-            var details = Self.focusDeliveryActionDetails(activation, raiseAccepted: raised)
+            var details = Self.focusDeliveryActionDetails(
+                activation, raiseAccepted: raised, keyDelivery: keyDelivery
+            )
             details.merge([
                 "command": command.rawValue,
                 "frontProcessPath": outcome.rawValue,
@@ -1291,7 +1300,8 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
 
     private static func focusDeliveryActionDetails(
         _ activation: OwnerActivation,
-        raiseAccepted: Bool
+        raiseAccepted: Bool,
+        keyDelivery: KeyWindowDelivery?
     ) -> [String: String] {
         guard let trace = activation.windowServerTrace else {
             return [
@@ -1306,7 +1316,8 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
             "frontProcessSymbolResolved": "\(trace.frontProcessSymbolResolved)",
             "frontRequestAccepted": "\(trace.accepted)",
             "frontRequestStatus": trace.frontRequestStatus.map(String.init) ?? "not_attempted",
-            "keyWindowEventStatus": trace.keyWindowEventStatus.map(String.init) ?? "not_attempted",
+            "keyWindowEventStatus": keyDelivery?.diagnosticValue
+                ?? trace.keyWindowEventStatus.map(String.init) ?? "not_attempted",
             "keyWindowEventSymbolResolved": "\(trace.keyWindowEventSymbolResolved)",
             "processSerialNumberStatus": trace.processSerialNumberStatus.map(String.init)
                 ?? "not_attempted",
@@ -1555,9 +1566,14 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
             focusRequest = (windowID: request.windowID, ownerPID: request.ownerPID, at: clock())
             scheduleFrontVerification(windowID: request.windowID, ownerPID: request.ownerPID)
         }
-        windowService.raiseWindowDeferred(windowID: request.windowID) { [weak self, diag] raised in
+        windowService.raiseWindowDeferred(
+            windowID: request.windowID,
+            thenMakingKey: activation.windowServerTrace?.pendingKeyWindow
+        ) { [weak self, diag] raised, keyDelivery in
             self?.focusDeliveryRaiseReturned(revision: request.revision)
-            var details = Self.focusDeliveryActionDetails(activation, raiseAccepted: raised)
+            var details = Self.focusDeliveryActionDetails(
+                activation, raiseAccepted: raised, keyDelivery: keyDelivery
+            )
             details.merge([
                 "attempt": "\(request.attempt)",
                 "command": request.command.rawValue,
@@ -1711,13 +1727,16 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
     ///
     /// AppKit remains the fallback: the private symbols may not resolve, and a window the server
     /// has already forgotten is refused. Both leave a stale-but-running app reachable.
+    ///
+    /// The window is not made key here: pass the trace's `pendingKeyWindow` to the raise that
+    /// must follow.
     @discardableResult
     private func activateOwner(of window: SpaceWindow,
                                raising windowID: CGWindowID? = nil,
                                inSpaceID spaceID: UUID? = nil) -> OwnerActivation {
         if let ownerPID = window.ownerPID {
             if let windowID {
-                let trace = windowService.frontWindowWithTrace(
+                let trace = windowService.frontProcessWithTrace(
                     windowID: windowID,
                     ownerPID: ownerPID
                 )

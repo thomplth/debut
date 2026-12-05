@@ -1,4 +1,5 @@
 import Accelerate
+import os
 import CoreGraphics
 
 /// A bundleless exclusive-fullscreen process has no durable application identity. Keep its
@@ -108,6 +109,8 @@ public struct FrontWindowDeliveryTrace: Sendable, Equatable {
     public let frontProcessSymbolResolved: Bool
     public let processSerialNumberSymbolResolved: Bool
     public let keyWindowEventSymbolResolved: Bool
+    /// Set when the process was fronted but the window is still to be made key.
+    public let pendingKeyWindow: KeyWindowRequest?
 
     public init(
         accepted: Bool,
@@ -116,7 +119,8 @@ public struct FrontWindowDeliveryTrace: Sendable, Equatable {
         keyWindowEventStatus: Int32?,
         frontProcessSymbolResolved: Bool,
         processSerialNumberSymbolResolved: Bool,
-        keyWindowEventSymbolResolved: Bool
+        keyWindowEventSymbolResolved: Bool,
+        pendingKeyWindow: KeyWindowRequest? = nil
     ) {
         self.accepted = accepted
         self.processSerialNumberStatus = processSerialNumberStatus
@@ -125,6 +129,51 @@ public struct FrontWindowDeliveryTrace: Sendable, Equatable {
         self.frontProcessSymbolResolved = frontProcessSymbolResolved
         self.processSerialNumberSymbolResolved = processSerialNumberSymbolResolved
         self.keyWindowEventSymbolResolved = keyWindowEventSymbolResolved
+        self.pendingKeyWindow = pendingKeyWindow
+    }
+}
+
+/// A window whose process was fronted, to be made key once it has been raised.
+public struct KeyWindowRequest: Sendable, Equatable {
+    public let windowID: CGWindowID
+    public let ownerPID: pid_t
+    let frontRequest: FrontRequestSequence.Number
+}
+
+public enum KeyWindowDelivery: Sendable, Equatable {
+    case posted(status: Int32)
+    /// Another front request came after this one, and keying this window would take focus back.
+    case superseded
+    case unavailable
+
+    var diagnosticValue: String {
+        switch self {
+        case .posted(let status): "\(status)"
+        case .superseded: "superseded"
+        case .unavailable: "not_attempted"
+        }
+    }
+}
+
+/// Numbers front requests so a key-window event can tell whether a later request overtook it.
+public final class FrontRequestSequence: Sendable {
+    public struct Number: Sendable, Equatable {
+        let value: UInt64
+    }
+
+    private let latest = OSAllocatedUnfairLock(initialState: UInt64(0))
+
+    public init() {}
+
+    func next() -> Number {
+        Number(value: latest.withLock { value in
+            value &+= 1
+            return value
+        })
+    }
+
+    func isLatest(_ number: Number) -> Bool {
+        latest.withLock { $0 == number.value }
     }
 }
 
@@ -435,6 +484,13 @@ public protocol WindowService: Sendable {
     /// main queue — and the switcher's fade queued behind it — for up to 577ms (KHA-856).
     /// `completion` may run on any queue.
     func raiseWindowDeferred(windowID: CGWindowID, completion: @escaping @Sendable (Bool) -> Void)
+    /// Raises as above, then makes the window key. Keying first would hold the raise behind the
+    /// app's own key-window work, which is what kept Mail's window back for ~350ms.
+    func raiseWindowDeferred(
+        windowID: CGWindowID,
+        thenMakingKey request: KeyWindowRequest?,
+        completion: @escaping @Sendable (Bool, KeyWindowDelivery?) -> Void
+    )
     /// Performs the target window's accessibility close action when the app exposes one.
     func closeWindow(windowID: CGWindowID) -> Bool
     /// Makes one window's process frontmost through the window server, naming the window so the
@@ -447,6 +503,12 @@ public protocol WindowService: Sendable {
     /// Same operation as `frontWindow`, retaining the individual private-API results for a focus
     /// trace. The default preserves conformers that cannot expose those internal steps.
     func frontWindowWithTrace(
+        windowID: CGWindowID,
+        ownerPID: pid_t
+    ) -> FrontWindowDeliveryTrace
+    /// Fronts the process but leaves the window to be made key by the raise that must follow,
+    /// through the trace's `pendingKeyWindow`.
+    func frontProcessWithTrace(
         windowID: CGWindowID,
         ownerPID: pid_t
     ) -> FrontWindowDeliveryTrace
@@ -512,6 +574,23 @@ public extension WindowService {
         completion: @escaping @Sendable (Bool) -> Void
     ) {
         completion(raiseWindow(windowID: windowID))
+    }
+
+    func raiseWindowDeferred(
+        windowID: CGWindowID,
+        thenMakingKey request: KeyWindowRequest?,
+        completion: @escaping @Sendable (Bool, KeyWindowDelivery?) -> Void
+    ) {
+        raiseWindowDeferred(windowID: windowID) { raised in
+            completion(raised, request.map(FrontProcessManagement.makeKey))
+        }
+    }
+
+    func frontProcessWithTrace(
+        windowID: CGWindowID,
+        ownerPID: pid_t
+    ) -> FrontWindowDeliveryTrace {
+        frontWindowWithTrace(windowID: windowID, ownerPID: ownerPID)
     }
 
     func listAllWindowOwnerPIDs() -> [CGWindowID: pid_t]? { nil }

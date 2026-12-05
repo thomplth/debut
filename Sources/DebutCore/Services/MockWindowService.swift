@@ -23,6 +23,9 @@ public final class MockWindowService: WindowService, @unchecked Sendable {
     public var allWindowIDList: Set<CGWindowID>?
     public var raisedWindowIDs: [CGWindowID] = []
     public var raisedWindowID: CGWindowID?
+    /// Windows made key after their deferred raise, in the order the events were posted.
+    public var keyedWindowIDs: [CGWindowID] = []
+    private let frontRequests = FrontRequestSequence()
     public var closedWindowIDs: [CGWindowID] = []
     public var closeWindowResult: Bool = true
     public var activatedBundleID: String?
@@ -192,6 +195,23 @@ public final class MockWindowService: WindowService, @unchecked Sendable {
         if holdsDeferredRaises { heldRaises.append(raise) } else { raise() }
     }
 
+    public func raiseWindowDeferred(
+        windowID: CGWindowID,
+        thenMakingKey request: KeyWindowRequest?,
+        completion: @escaping @Sendable (Bool, KeyWindowDelivery?) -> Void
+    ) {
+        let raise = {
+            let raised = self.raiseWindow(windowID: windowID)
+            let delivery = request.map { request -> KeyWindowDelivery in
+                guard self.frontRequests.isLatest(request.frontRequest) else { return .superseded }
+                self.keyedWindowIDs.append(request.windowID)
+                return .posted(status: 0)
+            }
+            completion(raised, delivery)
+        }
+        if holdsDeferredRaises { heldRaises.append(raise) } else { raise() }
+    }
+
     public func runHeldRaises() {
         let raises = heldRaises
         heldRaises = []
@@ -205,6 +225,7 @@ public final class MockWindowService: WindowService, @unchecked Sendable {
 
     public func frontWindow(windowID: CGWindowID, ownerPID: pid_t) -> Bool {
         frontedWindows.append(FrontWindowRequest(windowID: windowID, ownerPID: ownerPID))
+        _ = frontRequests.next()
         return frontWindowResult
     }
 
@@ -213,6 +234,7 @@ public final class MockWindowService: WindowService, @unchecked Sendable {
         ownerPID: pid_t
     ) -> FrontWindowDeliveryTrace {
         frontedWindows.append(FrontWindowRequest(windowID: windowID, ownerPID: ownerPID))
+        _ = frontRequests.next()
         return frontWindowDeliveryTrace ?? FrontWindowDeliveryTrace(
             accepted: frontWindowResult,
             processSerialNumberStatus: nil,
@@ -221,6 +243,28 @@ public final class MockWindowService: WindowService, @unchecked Sendable {
             frontProcessSymbolResolved: true,
             processSerialNumberSymbolResolved: true,
             keyWindowEventSymbolResolved: true
+        )
+    }
+
+    public func frontProcessWithTrace(
+        windowID: CGWindowID,
+        ownerPID: pid_t
+    ) -> FrontWindowDeliveryTrace {
+        let trace = frontWindowWithTrace(windowID: windowID, ownerPID: ownerPID)
+        guard trace.accepted else { return trace }
+        return FrontWindowDeliveryTrace(
+            accepted: true,
+            processSerialNumberStatus: trace.processSerialNumberStatus,
+            frontRequestStatus: trace.frontRequestStatus,
+            keyWindowEventStatus: nil,
+            frontProcessSymbolResolved: trace.frontProcessSymbolResolved,
+            processSerialNumberSymbolResolved: trace.processSerialNumberSymbolResolved,
+            keyWindowEventSymbolResolved: trace.keyWindowEventSymbolResolved,
+            pendingKeyWindow: KeyWindowRequest(
+                windowID: windowID,
+                ownerPID: ownerPID,
+                frontRequest: frontRequests.next()
+            )
         )
     }
 
