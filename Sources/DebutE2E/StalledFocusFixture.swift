@@ -5,9 +5,6 @@ import Foundation
 /// Debut's 50ms read for one of them 126 times in 147, so every switch to it was dropped while
 /// the WindowServer saw each one (KHA-1166). Only that read stalls; the app's windows, their
 /// order and every other AX answer stay prompt.
-///
-/// It runs as a copy of this harness wrapped in a bundle, because Debut only manages windows of
-/// regular apps with a bundle identity.
 enum StalledFocusFixture {
     static let subcommand = "stalled-focus-fixture"
     static let bundleIdentifier = "com.thomplth.debut.e2e.stalled-focus"
@@ -53,37 +50,8 @@ enum StalledFocusFixture {
         )
     }
 
-    /// Writes `StalledFocus.app` around a copy of this executable and returns it.
     static func makeBundle() -> URL? {
-        guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath() else { return nil }
-        let bundle = URL(fileURLWithPath: "/tmp/debut-e2e-fixtures/StalledFocus.app")
-        let contents = bundle.appendingPathComponent("Contents")
-        let macOS = contents.appendingPathComponent("MacOS")
-        let fileManager = FileManager.default
-        try? fileManager.removeItem(at: bundle)
-        do {
-            try fileManager.createDirectory(at: macOS, withIntermediateDirectories: true)
-            try fileManager.copyItem(at: executable, to: macOS.appendingPathComponent("StalledFocus"))
-            let plist: [String: Any] = [
-                "CFBundleIdentifier": bundleIdentifier,
-                "CFBundleExecutable": "StalledFocus",
-                "CFBundleName": "Stalled Focus",
-                "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-                "NSHighResolutionCapable": true,
-            ]
-            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-            try data.write(to: contents.appendingPathComponent("Info.plist"))
-        } catch {
-            return nil
-        }
-        let sign = Process()
-        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        sign.arguments = ["--force", "--sign", "-", bundle.path]
-        try? sign.run()
-        sign.waitUntilExit()
-        return bundle
+        FixtureBundle.make(named: "StalledFocus", bundleIdentifier: bundleIdentifier)
     }
 }
 

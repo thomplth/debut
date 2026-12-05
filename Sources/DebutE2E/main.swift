@@ -46,6 +46,10 @@ if CommandLine.arguments.contains(StalledFocusFixture.subcommand) {
     StalledFocusFixture.run()
 }
 
+if CommandLine.arguments.contains(ClickToKeyFixture.subcommand) {
+    ClickToKeyFixture.run()
+}
+
 if CommandLine.arguments.dropFirst().first == "provision-desktops" {
     let target = Int(CommandLine.arguments.dropFirst(2).first ?? "") ?? 3
     exit(DesktopProvisioning.ensureDesktops(target) ? 0 : 1)
@@ -1526,6 +1530,11 @@ func focusedWindowElement(for processIdentifier: pid_t) -> AXUIElement? {
 }
 
 /// Read the live keyboard owner so cached application state cannot pass a failed switch.
+///
+/// This is the window the focused app names, not proof that typed keys reach it: an app names its
+/// remembered window before that window is key, and no AX attribute reports key status reliably
+/// (window AXFocused stayed false for TextEdit's key windows in the Tart guest). A check that
+/// needs keyboard delivery types into a fixture instead, as `scenario_click_to_key_switch` does.
 func liveKeyboardFocus() -> (ownerPID: pid_t, windowID: CGWindowID)? {
     let system = AXUIElementCreateSystemWide()
     AXUIElementSetMessagingTimeout(system, 0.05)
@@ -6097,6 +6106,7 @@ let scenarioBodies: [String: @MainActor () -> Void] = [
     "launch-focus-and-resize": scenario_launch_focus_and_resize,
     "slow-focus-app": scenario_slow_focus_app,
     "held-key-across-overlay": scenario_held_key_across_overlay,
+    "click-to-key-switch": scenario_click_to_key_switch,
     "move-duration-sweep": scenario_move_duration_sweep,
     "held-window-quick-switch": scenario_held_window_quick_switch,
 ]

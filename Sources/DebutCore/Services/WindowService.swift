@@ -144,14 +144,12 @@ public enum KeyWindowDelivery: Sendable, Equatable {
     case posted(status: Int32)
     /// Another front request came after this one, and keying this window would take focus back.
     case superseded
-    case alreadyKey
     case unavailable
 
     var diagnosticValue: String {
         switch self {
         case .posted(let status): "\(status)"
         case .superseded: "superseded"
-        case .alreadyKey: "already_key"
         case .unavailable: "not_attempted"
         }
     }

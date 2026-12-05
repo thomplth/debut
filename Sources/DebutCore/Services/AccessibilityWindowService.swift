@@ -97,7 +97,6 @@ public final class AccessibilityWindowService: WindowService, @unchecked Sendabl
     /// running app's window list into a dictionary read.
     public var windowElementResolver: ((CGWindowID) -> AXUIElement?)?
     var makeKeyWindow: @Sendable (KeyWindowRequest) -> KeyWindowDelivery = FrontProcessManagement.makeKey
-    var keyWindowOfOwner: @Sendable (pid_t) -> CGWindowID? = { boundedFocusedWindowID(for: $0) }
 
     /// Replaces the running-app scan in tests. Production leaves this nil.
     var elementScanOverride: ((CGWindowID) -> AXUIElement?)?
@@ -1417,15 +1416,12 @@ public final class AccessibilityWindowService: WindowService, @unchecked Sendabl
         thenMakingKey request: KeyWindowRequest?,
         completion: @escaping @Sendable (Bool, KeyWindowDelivery?) -> Void
     ) {
-        let postKeyEvent = makeKeyWindow
-        let keyWindowOfOwner = keyWindowOfOwner
-        // The key event is a synthetic click, and Mail answers one by re-tinting its whole
-        // toolbar for ~500ms, during which a hide or any other request waits. A window the app
-        // already keeps key needs no click.
-        let makeKey: @Sendable (KeyWindowRequest) -> KeyWindowDelivery = { request in
-            keyWindowOfOwner(request.ownerPID) == request.windowID
-                ? .alreadyKey : postKeyEvent(request)
-        }
+        // Post the key click on every switch, even when the app's AXFocusedWindow already names
+        // this window. An inactive app names its remembered window there whether or not it will
+        // hold the keyboard, and Dia's window answers AXFocused=false even while key, so no AX
+        // read proves keyedness. Skipping the click on that evidence left Dia's raised window
+        // without keyboard input (KHA-1472).
+        let makeKey = makeKeyWindow
         if Self.isOwnWindow(windowID) {
             let raised = raiseWindow(windowID: windowID)
             completion(raised, request.map(makeKey))
