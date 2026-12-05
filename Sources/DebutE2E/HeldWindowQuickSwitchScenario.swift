@@ -80,6 +80,7 @@ func scenario_held_window_quick_switch() {
         test(stillCheck) { false }
         return
     }
+    let fixtureEventsBefore = eventCursor()
     let fixtureURL = writeFixtureFile(named: "held-window.txt", contents: "Debut held window fixture\n")
     let pid = launchNewTextEditInstance(opening: [fixtureURL])
     defer { if pid > 0 { NSRunningApplication(processIdentifier: pid)?.forceTerminate() } }
@@ -93,8 +94,14 @@ func scenario_held_window_quick_switch() {
             && modelSpace(of: window.windowID) == 0 && liveKeyboardFocus()?.windowID == window.windowID
     }
     guard ready, let window = fixture else {
+        let keyboardFocus = liveKeyboardFocus()
         info("  Held-window fixture: pid=\(pid) window=\(fixture?.windowID.description ?? "none") "
-            + (fixture.map { describe($0.windowID) } ?? ""))
+            + (fixture.map { describe($0.windowID) } ?? "")
+            + " keyboardFocus=\(keyboardFocus.map { "\($0.ownerPID)/\($0.windowID)" } ?? "none")\n"
+            + eventLines(events(since: fixtureEventsBefore, where: { event in
+                event["ownerPID"] == "\(pid)"
+                    || fixture.map { event.values.contains("\($0.windowID)") } ?? false
+            })))
         test(stillCheck) { false }
         return
     }
