@@ -97,6 +97,7 @@ public final class AccessibilityWindowService: WindowService, @unchecked Sendabl
     /// running app's window list into a dictionary read.
     public var windowElementResolver: ((CGWindowID) -> AXUIElement?)?
     var makeKeyWindow: @Sendable (KeyWindowRequest) -> KeyWindowDelivery = FrontProcessManagement.makeKey
+    var keyWindowOfOwner: @Sendable (pid_t) -> CGWindowID? = { boundedFocusedWindowID(for: $0) }
 
     /// Replaces the running-app scan in tests. Production leaves this nil.
     var elementScanOverride: ((CGWindowID) -> AXUIElement?)?
@@ -233,13 +234,13 @@ public final class AccessibilityWindowService: WindowService, @unchecked Sendabl
         else {
             return WindowFocusObservation(
                 frontmostApplicationPID: frontmostApplicationPID(),
-                axFocusedWindowID: boundedFocusedWindowID(for: ownerPID),
+                axFocusedWindowID: Self.boundedFocusedWindowID(for: ownerPID),
                 visibleWindows: []
             )
         }
         return WindowFocusObservation(
             frontmostApplicationPID: frontmostApplicationPID(),
-            axFocusedWindowID: boundedFocusedWindowID(for: ownerPID),
+            axFocusedWindowID: Self.boundedFocusedWindowID(for: ownerPID),
             visibleWindows: Self.visibleWindowZOrder(ownerPID: ownerPID, in: windows)
         )
     }
@@ -286,7 +287,7 @@ public final class AccessibilityWindowService: WindowService, @unchecked Sendabl
         }
     }
 
-    private func boundedFocusedWindowID(for pid: pid_t) -> CGWindowID? {
+    private static func boundedFocusedWindowID(for pid: pid_t) -> CGWindowID? {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.05)
         var focusedRef: CFTypeRef?
@@ -1416,7 +1417,15 @@ public final class AccessibilityWindowService: WindowService, @unchecked Sendabl
         thenMakingKey request: KeyWindowRequest?,
         completion: @escaping @Sendable (Bool, KeyWindowDelivery?) -> Void
     ) {
-        let makeKey = makeKeyWindow
+        let postKeyEvent = makeKeyWindow
+        let keyWindowOfOwner = keyWindowOfOwner
+        // The key event is a synthetic click, and Mail answers one by re-tinting its whole
+        // toolbar for ~500ms, during which a hide or any other request waits. A window the app
+        // already keeps key needs no click.
+        let makeKey: @Sendable (KeyWindowRequest) -> KeyWindowDelivery = { request in
+            keyWindowOfOwner(request.ownerPID) == request.windowID
+                ? .alreadyKey : postKeyEvent(request)
+        }
         if Self.isOwnWindow(windowID) {
             let raised = raiseWindow(windowID: windowID)
             completion(raised, request.map(makeKey))

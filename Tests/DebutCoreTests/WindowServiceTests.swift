@@ -982,6 +982,45 @@ struct WindowServiceTests {
         #expect(finished.wait(timeout: .now() + 5) == .success)
     }
 
+    @Test("A raised window its app already keeps key is not clicked to make it key")
+    func alreadyKeyWindowIsNotClicked() {
+        let delivery = Self.keyDelivery(appKeyWindowID: 42)
+        #expect(delivery.result == .alreadyKey)
+        #expect(delivery.posted == false)
+    }
+
+    @Test("A raised window its app does not keep key is clicked to make it key")
+    func otherKeyWindowIsClicked() {
+        let delivery = Self.keyDelivery(appKeyWindowID: 7)
+        #expect(delivery.result == .posted(status: 0))
+        #expect(delivery.posted == true)
+    }
+
+    private static func keyDelivery(
+        appKeyWindowID: CGWindowID?
+    ) -> (result: KeyWindowDelivery?, posted: Bool) {
+        let service = AccessibilityWindowService()
+        let element = AXUIElementCreateSystemWide()
+        service.windowElementResolver = { _ in element }
+        service.keyWindowOfOwner = { _ in appKeyWindowID }
+        let posted = OSAllocatedUnfairLock(initialState: false)
+        service.makeKeyWindow = { _ in
+            posted.withLock { $0 = true }
+            return .posted(status: 0)
+        }
+        let result = OSAllocatedUnfairLock<KeyWindowDelivery?>(initialState: nil)
+        let finished = DispatchSemaphore(value: 0)
+        let request = KeyWindowRequest(
+            windowID: 42, ownerPID: 9_999, frontRequest: FrontRequestSequence().next()
+        )
+        service.raiseWindowDeferred(windowID: 42, thenMakingKey: request) { _, delivery in
+            result.withLock { $0 = delivery }
+            finished.signal()
+        }
+        _ = finished.wait(timeout: .now() + 5)
+        return (result.withLock { $0 }, posted.withLock { $0 })
+    }
+
     @Test("Raising without a resolver still scans, so untracked windows keep working")
     func missingResolverStillScans() {
         let service = AccessibilityWindowService()

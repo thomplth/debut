@@ -151,7 +151,7 @@ public enum FrontProcessManagement {
         guard let pending = fronted.pendingKeyWindow else { return fronted }
         let keyStatus: Int32? = switch makeKey(pending) {
         case .posted(let status): status
-        case .superseded, .unavailable: nil
+        case .superseded, .alreadyKey, .unavailable: nil
         }
         return FrontWindowDeliveryTrace(
             accepted: fronted.accepted,
