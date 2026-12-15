@@ -22,6 +22,7 @@ nonisolated(unsafe) var currentGroup = ""
 nonisolated(unsafe) var recordedScenarios: [[String: String]] = []
 nonisolated(unsafe) var recordedChecks: [[String: String]] = []
 let environment = ProcessInfo.processInfo.environment
+let isRemoteCI = environment["DEBUT_E2E_REMOTE"] == "1"
 let isGitHubHosted = environment["GITHUB_ACTIONS"] == "true"
 let skipsSyntheticDrags = isGitHubHosted
 let hostedDragTests: Set<String> = [
@@ -53,6 +54,11 @@ if CommandLine.arguments.contains(ClickToKeyFixture.subcommand) {
 if CommandLine.arguments.dropFirst().first == "provision-desktops" {
     let target = Int(CommandLine.arguments.dropFirst(2).first ?? "") ?? 3
     exit(DesktopProvisioning.ensureDesktops(target) ? 0 : 1)
+}
+
+if CommandLine.arguments.dropFirst().first == "desktop-count" {
+    print(SpaceService().userDesktops().count)
+    exit(0)
 }
 
 if CommandLine.arguments.dropFirst().first == "reset-desktops" {
@@ -1415,6 +1421,30 @@ func debutApplicationURL() -> URL {
 
 func launchDebut(arguments: [String] = []) -> NSRunningApplication? {
     let url = debutApplicationURL()
+    if isRemoteCI {
+        guard let executable = Bundle(url: url)?.executableURL else { return nil }
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.standardError
+        do {
+            try process.run()
+        } catch {
+            info("Launching \(executable.path) failed: \(error)")
+            return nil
+        }
+        var application: NSRunningApplication?
+        let launched = waitFor(timeout: 10) {
+            application = NSRunningApplication(processIdentifier: process.processIdentifier)
+            return application?.isFinishedLaunching == true || !process.isRunning
+        }
+        guard launched, process.isRunning else {
+            info("Debut did not finish launching, pid=\(process.processIdentifier) running=\(process.isRunning)")
+            return nil
+        }
+        return application
+    }
     let semaphore = DispatchSemaphore(value: 0)
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.arguments = arguments
@@ -1622,6 +1652,12 @@ func waitForSpaceCount(_ expected: Int, timeout: TimeInterval = 5) -> Bool {
 }
 
 func toggleSystemWindowOverview(mode: Int) {
+    if isRemoteCI, mode == 0 {
+        let wasActive = systemWindowOverviewActive()
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Mission Control.app"))
+        _ = waitFor { systemWindowOverviewActive() != wasActive }
+        return
+    }
     let process = Process()
     process.executableURL = URL(
         fileURLWithPath: "/System/Applications/Mission Control.app/Contents/MacOS/Mission Control"
@@ -1667,6 +1703,10 @@ func dockBackdropStaysOnDesktop() -> Bool {
           !systemWindowOverviewActive(),
           SpaceService().currentDesktopIndex() != nil
     else { return false }
+    return dockBackdropOnScreen()
+}
+
+func dockBackdropOnScreen() -> Bool {
     let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
     return windows.contains { window in
         (window[kCGWindowOwnerName as String] as? String) == "Dock"
@@ -2042,10 +2082,10 @@ let debutURL = debutApplicationURL()
 let running = NSRunningApplication.runningApplications(withBundleIdentifier: debutBundleID)
 if running.isEmpty {
     info("Launching Debut...")
-    let sem = DispatchSemaphore(value: 0)
-    NSWorkspace.shared.openApplication(at: debutURL, configuration: NSWorkspace.OpenConfiguration()) { _, _ in sem.signal() }
-    sem.wait()
-    wait(3)
+    guard waitForDebutReady(launchDebut()) else {
+        fail("Debut did not start at \(debutURL.path)")
+        exit(1)
+    }
 } else {
     info("Debut running (PID \(running[0].processIdentifier))")
 }
@@ -3242,23 +3282,41 @@ func scenario_navigation_controls() {
         // (KHA-1137). Those two checks are a known limitation there, not a regression.
         let untrustedBackdrop = dockBackdropStaysOnDesktop()
         let overviewRequestedAt = Date()
-        let overviewEventsBefore = eventCursor()
+        let usesLiveBackdrop = isRemoteCI && !untrustedBackdrop
+            && ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
         toggleSystemWindowOverview(mode: 0)
-        let yieldedToOverview = waitFor(timeout: 8) { systemWindowOverviewActive() }
+        let overviewReadyForInput = waitFor(timeout: 8) {
+            systemWindowOverviewActive() && (!usesLiveBackdrop || dockBackdropOnScreen())
+        }
         info(
-            "Mission Control opened=\(yieldedToOverview) after "
+            "Mission Control opened=\(overviewReadyForInput) after "
                 + String(format: "%.1fs", Date().timeIntervalSince(overviewRequestedAt))
+                + " markers=\(systemOverviewMarkers())"
         )
-        postPhysicalSwipeGesture(progress: 0.6)
-        wait(0.3)
-        let overviewSwipeStayedNative = events(since: overviewEventsBefore) {
-            $0["event"] == "desktop_swipe_claimed"
-        }.isEmpty
-        postControlArrow(kVK_RightArrow)
-        wait(0.3)
-        let overviewInputsStayedNative = events(since: overviewEventsBefore) {
-            ($0["keyEvent"] ?? "").contains("switchAdjacentSpace")
-        }.isEmpty
+        if !overviewReadyForInput { _ = takeScreenshot("mission_control_missing") }
+
+        func stayedNative(_ input: String, send: () -> Void) -> Bool {
+            let cursor = eventCursor()
+            send()
+            if !usesLiveBackdrop { wait(0.3) }
+            var observations: [[String: String]] = []
+            let received = waitFor {
+                observations = events(since: cursor) {
+                    $0["event"] == "desktop_navigation_input_yielded"
+                        || $0["event"] == "desktop_swipe_claimed"
+                        || ($0["keyEvent"] ?? "").contains("switchAdjacentSpace")
+                }
+                return !usesLiveBackdrop || !observations.isEmpty
+            }
+            info("Mission Control \(input): received=\(received) events=\(observations)")
+            return received && observations.allSatisfy {
+                $0["event"] == "desktop_navigation_input_yielded"
+                    && (!usesLiveBackdrop || $0["reason"] == "dockOverviewActive")
+            }
+        }
+
+        let overviewSwipeStayedNative = stayedNative("swipe") { postPhysicalSwipeGesture(progress: 0.6) }
+        let overviewArrowStayedNative = stayedNative("Control-arrow") { postControlArrow(kVK_RightArrow) }
         let resumedAfterOverview = dismissSystemWindowOverview()
 
         if untrustedBackdrop {
@@ -3267,10 +3325,10 @@ func scenario_navigation_controls() {
             skipTest("Trackpad swipes stay native inside Mission Control", reason: reason)
         } else {
             test("Control-arrow stays native inside Mission Control") {
-                yieldedToOverview && overviewInputsStayedNative
+                overviewReadyForInput && overviewArrowStayedNative
             }
             test("Trackpad swipes stay native inside Mission Control") {
-                yieldedToOverview && overviewSwipeStayedNative
+                overviewReadyForInput && overviewSwipeStayedNative
             }
         }
 

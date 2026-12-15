@@ -133,6 +133,17 @@ verify affected --base "$base" > /dev/null 2>&1 || true
 grep -q '^tart' "$STUB_LOG" || fail "a changed input must be allowed to run again"
 unset STUB_TART_RESULT
 
+cp "$stubs/tart" "$fixture/scripts/tart-e2e.sh"
+sed 's/echo "tart /echo "remote /' "$stubs/tart" > "$fixture/scripts/remote-e2e.sh"
+chmod +x "$fixture/scripts/remote-e2e.sh"
+unset DEBUT_VERIFY_TART DEBUT_CI_HOST
+: > "$STUB_LOG"
+STUB_TART_RESULT=failed DEBUT_CI_HOST=first verify full > "$work/out" 2>&1 && fail "a remote failure must fail verification"
+grep -q '^remote run' "$STUB_LOG" || fail "an explicit CI host must use the remote runner"
+DEBUT_CI_HOST=second verify full > "$work/out" 2>&1 || fail "another CI host must have an independent retry history"
+verify full > "$work/out" 2>&1 || fail "a remote failure must not block Tart"
+grep -q '^tart run' "$STUB_LOG" || fail "without a CI host the runner must default to Tart"
+
 if (( failures > 0 )); then
     exit 1
 fi

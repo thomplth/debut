@@ -64,6 +64,7 @@
     {"pattern": "docs/media/*", "e2e": ["smoke", "onboarding", "rendering"], "swift": false, "reason": "media bundled into onboarding"},
 
     {"pattern": "scripts/tart-*", "e2e": "full", "swift": false, "reason": "Tart harness plumbing"},
+    {"pattern": "scripts/remote-e2e.sh", "e2e": "full", "swift": false, "reason": "Remote bare-metal E2E harness plumbing"},
     {"pattern": "scripts/e2e-test.sh", "e2e": "full", "swift": false, "reason": "E2E harness plumbing"},
     {"pattern": "scripts/ci-e2e.sh", "e2e": "full", "swift": false, "reason": "E2E harness plumbing"},
     {"pattern": "scripts/build-app.sh", "e2e": "full", "swift": false, "reason": "the build every group runs"},

@@ -39,11 +39,16 @@ def stage(title, command):
     return status
 
 
-def tart_command(selection):
-    tart = os.environ.get("DEBUT_VERIFY_TART", os.path.join(REPO, "scripts", "tart-e2e.sh"))
+def e2e_command(selection):
+    default_runner = (
+        os.path.join(REPO, "scripts", "remote-e2e.sh")
+        if os.environ.get("DEBUT_CI_HOST")
+        else os.path.join(REPO, "scripts", "tart-e2e.sh")
+    )
+    runner = os.environ.get("DEBUT_VERIFY_TART", default_runner)
     if selection["e2e"] == "full":
-        return [tart, "run", "--duration-profile", "full"]
-    command = [tart, "run", "--groups", ",".join(selection["e2e"]),
+        return [runner, "run", "--duration-profile", "full"]
+    command = [runner, "run", "--groups", ",".join(selection["e2e"]),
                "--duration-profile", selection["durationProfile"] or "ordinary"]
     if "rendering" not in selection["e2e"]:
         command.append("--no-gallery")
@@ -87,7 +92,7 @@ def retry_decision(key, reason):
     return None, trailing == 1
 
 
-def run_tart(command):
+def run_e2e(command):
     print(f"\n== E2E: {' '.join(shlex.quote(part) for part in command)}", flush=True)
     started = time.monotonic()
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -145,8 +150,9 @@ def main():
               "Run scripts/verify.sh again.", file=sys.stderr)
         return 3
 
-    command = tart_command(selection)
-    key = f'{selection["inputDigest"]}|{" ".join(command[1:])}'
+    command = e2e_command(selection)
+    host = os.environ.get("DEBUT_CI_HOST", "mbp-ci") if command[0].endswith("/remote-e2e.sh") else ""
+    key = f'{selection["inputDigest"]}|{host}|{shlex.join(command)}'
     refusal, recovery = retry_decision(key, args.retry_reason)
     if refusal:
         print("\n" + refusal, file=sys.stderr)
@@ -156,7 +162,7 @@ def main():
     if args.retry_reason:
         print(f"\nAnother attempt on these inputs, because: {args.retry_reason}")
 
-    status, result, evidence = run_tart(command)
+    status, result, evidence = run_e2e(command)
     record({
         "key": key, "result": result, "evidence": evidence, "reason": args.retry_reason,
         "recoveryRetry": recovery, "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
