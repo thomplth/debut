@@ -2344,7 +2344,18 @@ public final class SpaceService: SpaceSwitching, @unchecked Sendable {
                 completion(nil)
                 return
             }
-            completion(place(desktopID, onStack: stackID, at: placement, in: listed))
+            let placed = place(desktopID, onStack: stackID, at: placement, in: listed)
+            guard let placed, placed.index != listed.location(ofSpace: desktopID)?.index else {
+                completion(placed)
+                return
+            }
+            // On macOS 27.2 the Dock can still swipe to the old neighbor after SkyLight lists
+            // the inserted desktop. Give the Dock time to adopt the order before committing.
+            moveQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [self] in
+                completion(DesktopManagementPlan.createdLocation(
+                    of: desktopID, onStack: stackID, in: spaceTopology()
+                ))
+            }
         }
     }
 
