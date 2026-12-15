@@ -2894,6 +2894,12 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
         return space.windows.map { "\($0.windowID)" }.joined(separator: ",")
     }
 
+    private func initialCommandTabIndex(in windows: [SpaceWindow]) -> Int {
+        if frontmostAppIsExcluded { return 0 }
+        guard activeTutorialScope == nil, let frontmostAppBundleID else { return 1 }
+        return windows.first?.ownerBundleID == frontmostAppBundleID ? 1 : 0
+    }
+
     private func handleCmdTabTap() {
         if retryUnconfirmedFocusDelivery(for: .commandTab) { return }
         if let scope = tutorialScope, let focused = probeFocusedWindow().windowID, scope.windowIDs.contains(focused) {
@@ -2902,7 +2908,7 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
             return
         }
         let activeSpace = spaceManager.activeSpace
-        let targetIndex = frontmostAppIsExcluded ? 0 : 1
+        let targetIndex = initialCommandTabIndex(in: activeSpace.windows)
         guard activeSpace.windows.indices.contains(targetIndex) else { return }
         focusWindow(
             activeSpace.windows[targetIndex].windowID,
@@ -2916,8 +2922,8 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
         setupOverlay()
         overlayFocusCommand = .commandTab
         overlayPractice = .workspace
-        let windowCount = overlaySpaceManager.activeSpace.windows.count
-        selectedWindowIndex = !frontmostAppIsExcluded && windowCount >= 2 ? 1 : 0
+        let windows = overlaySpaceManager.activeSpace.windows
+        selectedWindowIndex = windows.count >= 2 ? initialCommandTabIndex(in: windows) : 0
     }
 
     private func openOverlay(selectLastWindow: Bool) {

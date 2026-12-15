@@ -836,6 +836,34 @@ struct SpaceControllerTests {
         #expect(controller.isSpaceManagerVisible)
     }
 
+    @Test("Command-Tab returns to the previous window before the launching app's window is discovered",
+          arguments: [false, true])
+    func cmdTabDuringLaunch(hold: Bool) {
+        let (controller, windows, keyboard) = makeController()
+        let spaceID = controller.spaceManager.activeSpaceID
+        controller.spaceManager.addWindow(
+            SpaceWindow(windowID: 97, ownerBundleID: "com.apple.mail", ownerName: "Mail", windowTitle: "Inbox"),
+            toSpaceID: spaceID
+        )
+        controller.spaceManager.addWindow(
+            SpaceWindow(windowID: 4646, ownerBundleID: "company.thebrowser.dia", ownerName: "Dia", windowTitle: "New Tab"),
+            toSpaceID: spaceID
+        )
+        controller.updateFrontmostApp(bundleID: "company.thebrowser.dia")
+        controller.updateFrontmostApp(bundleID: "com.apple.Music")
+
+        if hold {
+            keyboard.simulateEvent(.cmdTabHold)
+            #expect(controller.selectedWindowIndex == 0)
+            keyboard.simulateEvent(.cmdRelease)
+        } else {
+            keyboard.simulateEvent(.cmdTabTap)
+        }
+
+        #expect(windows.raisedWindowID == 4646)
+        #expect(windows.activatedBundleID == "company.thebrowser.dia")
+    }
+
     @Test("Cmd+Tab from an excluded app starts on the space MRU window")
     func excludedAppCmdTabStartsAtMRU() {
         let (controller, _, keyboardService) = makeController()
