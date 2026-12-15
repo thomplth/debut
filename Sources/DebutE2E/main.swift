@@ -5722,7 +5722,25 @@ func scenario_move_duration_sweep() {
             try? settingsStore.saveSettings(settings)
             clearDiagnosticFile()
             let ready = waitForDebutReady(launchDebut())
-            let atFirst = quickSwitch(to: 0, using: moveSpaces)
+            // Each relaunched Debut can block its main thread for seconds the first time it shows
+            // the desktop switch indicator, while DockGlass tunes the glass (3.9 s and 4.3 s on the
+            // 2026-12-15 hosted nightly). Show it once here so the chain timing below excludes it.
+            let indicatorCursor = eventCursor()
+            _ = quickSwitch(to: 1, using: moveSpaces)
+            postQuickSwitch(to: 0)
+            let atFirst = waitFor(timeout: 15) {
+                moveSpaces.currentDesktopIndex() == 0
+                    && readState()["activeSpaceIndex"] == "0"
+                    && !events(since: indicatorCursor) {
+                        $0["event"] == "desktop_switch_indicator_shown" && $0["desktopPosition"] == "1"
+                    }.isEmpty
+            }
+            if !atFirst {
+                info("  Indicator warm-up did not return to desktop 1: desktop="
+                    + "\(moveSpaces.currentDesktopIndex().map(String.init) ?? "none") "
+                    + "model=\(readState()["activeSpaceIndex"] ?? "none") "
+                    + "indicators=\(events(since: indicatorCursor) { $0["event"] == "desktop_switch_indicator_shown" })")
+            }
             let focused = focusMoveFixture(fixture)
 
             func postMoveArrow(_ code: Int) {
@@ -5768,26 +5786,45 @@ func scenario_move_duration_sweep() {
                     + "isFixture=\(focus?.ownerPID == fixture.ownerPID)\n"
                     + debutEvents.map { "      \($0)" }.joined(separator: "\n")
             }
-            let chainEventsBefore = eventCursor()
-            let forwardStart = ProcessInfo.processInfo.systemUptime
-            // No settling between presses: later commands must retain the original window even
-            // when Dock is still on its first hop. Mix both aliases in the same traversal.
-            for code in [kVK_RightArrow, kVK_DownArrow, kVK_RightArrow] {
-                postMoveArrow(code)
-                wait(0.04)
+            func focusConfirmation(afterMoveTo index: Int, since cursor: UInt64) -> UInt64? {
+                let evidence = events(since: cursor) {
+                    $0["windowID"] == "\(fixture.windowID)"
+                        && ($0["event"] == "window_focus_delivery_confirmed"
+                            || ($0["event"] == "focused_window_moved" && $0["toSpaceIndex"] == "\(index)"))
+                }
+                guard let arrival = evidence.lastIndex(where: { $0["event"] == "focused_window_moved" })
+                else { return nil }
+                let confirmation = evidence[arrival...].last { $0["event"] == "window_focus_delivery_confirmed" }
+                return confirmation?["uptimeNanoseconds"].flatMap { UInt64($0) }
             }
-            let forwardLanded = waitFor(timeout: 5) { atEndpoint(3) }
-            let forwardElapsed = ProcessInfo.processInfo.systemUptime - forwardStart
+            // Time each leg to Debut's own confirmation, not to atEndpoint: its Accessibility reads
+            // of TextEdit saw the endpoint 1.3 s after Debut confirmed it on a hosted runner.
+            func chainLeg(_ codes: [Int], to index: Int)
+                -> (landed: Bool, elapsed: TimeInterval, observed: TimeInterval) {
+                let cursor = eventCursor()
+                let start = DispatchTime.now().uptimeNanoseconds
+                // No settling between presses: later commands must retain the original window even
+                // when Dock is still on its first hop. Mix both aliases in the same traversal.
+                for code in codes {
+                    postMoveArrow(code)
+                    wait(0.04)
+                }
+                var confirmed: UInt64?
+                let landed = waitFor(timeout: 5) {
+                    confirmed = focusConfirmation(afterMoveTo: index, since: cursor)
+                    return atEndpoint(index) && confirmed != nil
+                }
+                let observed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
+                return (landed, confirmed.map { (Double($0) - Double(start)) / 1e9 } ?? observed, observed)
+            }
+            let chainEventsBefore = eventCursor()
+            let forward = chainLeg([kVK_RightArrow, kVK_DownArrow, kVK_RightArrow], to: 3)
+            let (forwardLanded, forwardElapsed) = (forward.landed, forward.elapsed)
             let forwardDescription = endpointDescription()
             wait(0.15)
             let stillFocused = atEndpoint(3)
-            let reverseStart = ProcessInfo.processInfo.systemUptime
-            for code in [kVK_LeftArrow, kVK_UpArrow, kVK_LeftArrow] {
-                postMoveArrow(code)
-                wait(0.04)
-            }
-            let reverseLanded = waitFor(timeout: 5) { atEndpoint(0) }
-            let reverseElapsed = ProcessInfo.processInfo.systemUptime - reverseStart
+            let reverse = chainLeg([kVK_LeftArrow, kVK_UpArrow, kVK_LeftArrow], to: 0)
+            let (reverseLanded, reverseElapsed) = (reverse.landed, reverse.elapsed)
             // Leave margin for guest scheduling, but catch per-key delays or stalled confirmations.
             // Every hop after the first waits for the Dock to settle on purpose (KHA-1095); left
             // out, those waits ate 0.2s of the margin and a guest stall failed a chain that
@@ -5809,7 +5846,8 @@ func scenario_move_duration_sweep() {
                                  "reverseMilliseconds": Int(reverseElapsed * 1_000),
                                  "forwardFocused": forwardLanded && stillFocused,
                                  "reverseFocused": reverseLanded])
-            info("  \(milliseconds) ms: 1→4 \(Int(forwardElapsed * 1_000)) ms; 4→1 \(Int(reverseElapsed * 1_000)) ms")
+            info("  \(milliseconds) ms: 1→4 \(Int(forwardElapsed * 1_000)) ms (seen \(Int(forward.observed * 1_000)) ms); "
+                + "4→1 \(Int(reverseElapsed * 1_000)) ms (seen \(Int(reverse.observed * 1_000)) ms)")
             if [0, 150, 400].contains(milliseconds) {
                 _ = takeScreenshot("window_move_chain_\(milliseconds)ms")
             }
