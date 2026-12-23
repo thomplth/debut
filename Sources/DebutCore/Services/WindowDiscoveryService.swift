@@ -1095,6 +1095,9 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
                     "ownerPID": "\(pid)",
                     "attempts": "\(attempt + 1)",
                 ])
+                // Creation is only reported from now on. An app that hung through its launch
+                // opened its window earlier, after the one launch discovery had given up on it.
+                discoverLaunchedWindows(for: pid)
             }
             return
         }
@@ -2395,11 +2398,11 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         )
 
         if launchDiscoveryDelay == 0 {
-            discoverLaunchedWindows(for: app)
+            discoverLaunchedWindows(for: app.pid)
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + launchDiscoveryDelay) { [weak self] in
-            self?.discoverLaunchedWindows(for: app)
+            self?.discoverLaunchedWindows(for: app.pid)
         }
     }
 
@@ -2425,8 +2428,7 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         spaceSwitcher.map { $0.placedWindowIDs() }
     }
 
-    private func discoverLaunchedWindows(for app: AppInfo) {
-        let pid = app.pid
+    private func discoverLaunchedWindows(for pid: pid_t) {
         let windowService = windowService
         scheduleDiscoveryRead {
             let listedWindows = windowService.listWindows(ownerPIDs: [pid])

@@ -2695,6 +2695,38 @@ struct WindowDiscoveryServiceTests {
         #expect(retry.delays == [0.25])
     }
 
+    @Test("An app that hangs through its launch has the window it opened meanwhile found once it answers")
+    func windowOpenedWhileLaunchHungIsFound() {
+        let retry = DeferredWindowCreationRetryScheduler()
+        let app = AppInfo(bundleID: "com.slow", name: "Slow", pid: 20, isHidden: false)
+        let windowService = MockWindowService()
+        windowService.apps = [app]
+        let service = WindowDiscoveryService(
+            windowService: windowService,
+            focusedWindowProvider: { _ in nil },
+            launchDiscoveryDelay: 0,
+            processExitMonitor: MockProcessExitMonitor()
+        )
+        service.armingOverride = { _, _ in .armed }
+        var isAnswering = false
+        service.windowCreationObserverRegistrationOverride = { _ in
+            isAnswering ? .success : .cannotComplete
+        }
+        service.windowCreationObserverRetryScheduler = {
+            retry.schedule(delay: $0, work: $1)
+        }
+        var discovered: [CGWindowID] = []
+        service.onWindowsDiscovered = { discovered += $0.map(\.windowID) }
+
+        service.handleAppLaunch(app)
+        #expect(discovered.isEmpty)
+        isAnswering = true
+        windowService.windowList = [liveWindow(7, ownerPID: 20)]
+        retry.runAll()
+
+        #expect(discovered == [7])
+    }
+
     @Test("Launch and activation share one creation-observer retry chain")
     func launchAndActivationShareCreationObserverRetryChain() {
         let retry = DeferredWindowCreationRetryScheduler()
