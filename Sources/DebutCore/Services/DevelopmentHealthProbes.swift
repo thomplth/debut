@@ -237,28 +237,45 @@ struct RunLoopStallDetector: Sendable {
         case aboutToSleep
     }
 
+    /// Nanosecond clocks read together: time passed, and time the main thread spent running.
+    struct Mark: Sendable {
+        let uptime: UInt64
+        let threadCPU: UInt64
+    }
+
+    struct Stall: Equatable, Sendable {
+        let milliseconds: Double
+        /// Far below `milliseconds` means the main thread was waiting on something else, such as
+        /// an app slow to answer; close to it means the main thread itself was busy.
+        let cpuMilliseconds: Double
+    }
+
     private let thresholdNanoseconds: UInt64
-    private var workStartedAt: UInt64?
+    private var workStartedAt: Mark?
 
     init(thresholdMilliseconds: Double) {
         thresholdNanoseconds = UInt64(thresholdMilliseconds * 1_000_000)
     }
 
-    /// The stall's length in milliseconds when the work since the last mark crossed the threshold.
-    mutating func observe(_ activity: Activity, at now: UInt64) -> Double? {
+    /// The stall when the work since the last mark crossed the threshold.
+    mutating func observe(_ activity: Activity, at now: Mark) -> Stall? {
         defer { workStartedAt = activity == .aboutToSleep ? nil : now }
-        guard activity != .woke, let workStartedAt, now &- workStartedAt >= thresholdNanoseconds
+        guard activity != .woke, let start = workStartedAt,
+              now.uptime &- start.uptime >= thresholdNanoseconds
         else { return nil }
-        return Double(now - workStartedAt) / 1_000_000
+        return Stall(
+            milliseconds: Double(now.uptime - start.uptime) / 1_000_000,
+            cpuMilliseconds: Double(now.threadCPU &- start.threadCPU) / 1_000_000
+        )
     }
 }
 
 /// Unlike `MainQueueStallWatchdog`, which covers only render submission, this sees every pass of
-/// the main run loop. Each callback reads the clock and nothing else.
+/// the main run loop. Each callback reads two clocks and nothing else.
 final class MainRunLoopStallObserver {
     private var observer: CFRunLoopObserver?
 
-    init(thresholdMilliseconds: Double, onStall: @escaping (Double) -> Void) {
+    init(thresholdMilliseconds: Double, onStall: @escaping (RunLoopStallDetector.Stall) -> Void) {
         var detector = RunLoopStallDetector(thresholdMilliseconds: thresholdMilliseconds)
         let activities: CFRunLoopActivity = [.afterWaiting, .beforeTimers, .beforeWaiting]
         let observer = CFRunLoopObserverCreateWithHandler(nil, activities.rawValue, true, 0) { _, activity in
@@ -267,7 +284,11 @@ final class MainRunLoopStallObserver {
             case .beforeWaiting: .aboutToSleep
             default: .passBegan
             }
-            if let stall = detector.observe(mapped, at: DispatchTime.now().uptimeNanoseconds) {
+            let now = RunLoopStallDetector.Mark(
+                uptime: DispatchTime.now().uptimeNanoseconds,
+                threadCPU: clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            )
+            if let stall = detector.observe(mapped, at: now) {
                 onStall(stall)
             }
         }

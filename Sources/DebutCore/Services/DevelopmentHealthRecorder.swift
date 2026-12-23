@@ -134,8 +134,8 @@ final class DevelopmentHealthRecorder: @unchecked Sendable {
 
     func startObservingMainRunLoop() {
         guard stallObserver == nil else { return }
-        stallObserver = MainRunLoopStallObserver(thresholdMilliseconds: 100) { [weak self] milliseconds in
-            self?.mainRunLoopStalled(milliseconds: milliseconds)
+        stallObserver = MainRunLoopStallObserver(thresholdMilliseconds: 100) { [weak self] stall in
+            self?.mainRunLoopStalled(stall)
         }
     }
 
@@ -257,9 +257,10 @@ final class DevelopmentHealthRecorder: @unchecked Sendable {
 
     // MARK: - Stalls
 
-    func mainRunLoopStalled(milliseconds: Double) {
+    func mainRunLoopStalled(_ stall: RunLoopStallDetector.Stall) {
         report("main_run_loop_stalled", .retained, [
-            "milliseconds": Self.format(milliseconds),
+            "milliseconds": Self.format(stall.milliseconds),
+            "cpuMilliseconds": Self.format(stall.cpuMilliseconds),
             "overlayVisible": "\(session != nil)",
         ])
     }

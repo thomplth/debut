@@ -283,14 +283,15 @@ struct DevelopmentHealthRecorderTests {
         #expect(ready["milliseconds"] == "420.0")
     }
 
-    @Test("A main run-loop stall is reported with whether the overlay was up")
+    @Test("A main run-loop stall is reported with its CPU time and whether the overlay was up")
     func stallReported() throws {
         let recorder = makeRecorder()
         recorder.overlayShown(traceID: nil, screen: nil)
-        recorder.mainRunLoopStalled(milliseconds: 276.4)
+        recorder.mainRunLoopStalled(.init(milliseconds: 276.4, cpuMilliseconds: 3.1))
 
         let stall = try #require(reports.events("main_run_loop_stalled").first)
         #expect(stall["milliseconds"] == "276.4")
+        #expect(stall["cpuMilliseconds"] == "3.1")
         #expect(stall["overlayVisible"] == "true")
     }
 }
@@ -300,15 +301,17 @@ struct RunLoopStallDetectorTests {
     @Test("Work longer than the threshold within one pass is a stall; sleeping between passes is not")
     func detectsLongPassesOnly() {
         var detector = RunLoopStallDetector(thresholdMilliseconds: 100)
-        let ms: (Double) -> UInt64 = { UInt64($0 * 1_000_000) }
+        let ms: (Double) -> RunLoopStallDetector.Mark = {
+            .init(uptime: UInt64($0 * 1_000_000), threadCPU: UInt64($0 * 100_000))
+        }
         #expect(detector.observe(.woke, at: ms(0)) == nil)
         #expect(detector.observe(.passBegan, at: ms(30)) == nil)
         #expect(detector.observe(.aboutToSleep, at: ms(60)) == nil)
         #expect(detector.observe(.woke, at: ms(5_000)) == nil)
-        #expect(detector.observe(.passBegan, at: ms(5_250)) == 250)
+        #expect(detector.observe(.passBegan, at: ms(5_250)) == .init(milliseconds: 250, cpuMilliseconds: 25))
         #expect(detector.observe(.aboutToSleep, at: ms(5_270)) == nil)
         #expect(detector.observe(.passBegan, at: ms(9_000)) == nil)
-        #expect(detector.observe(.aboutToSleep, at: ms(9_150)) == 150)
+        #expect(detector.observe(.aboutToSleep, at: ms(9_150)) == .init(milliseconds: 150, cpuMilliseconds: 15))
     }
 }
 
