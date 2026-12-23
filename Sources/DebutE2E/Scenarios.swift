@@ -82,6 +82,8 @@ let e2eScenarioCatalog: [E2EScenarioDescriptor] = [
           summary: "Focus inside a just-launched app, and a resized window reshaping its card"),
     .init(id: "slow-focus-app", group: .windowLifecycle, debut: .running,
           summary: "Focus inside, and into, an app too slow to answer Accessibility"),
+    .init(id: "hung-launch", group: .windowLifecycle, debut: .running,
+          summary: "An app that hangs while launching leaves Debut responsive"),
     .init(id: "move-duration-sweep", group: .windowMoves, debut: .running,
           summary: "Command-Option arrows chain across desktops at every switch duration"),
     .init(id: "held-window-quick-switch", group: .windowMoves, debut: .running,

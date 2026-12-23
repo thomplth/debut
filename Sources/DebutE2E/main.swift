@@ -47,6 +47,10 @@ if CommandLine.arguments.contains(StalledFocusFixture.subcommand) {
     StalledFocusFixture.run()
 }
 
+if CommandLine.arguments.contains(HungLaunchFixture.subcommand) {
+    HungLaunchFixture.run()
+}
+
 if CommandLine.arguments.contains(ClickToKeyFixture.subcommand) {
     ClickToKeyFixture.run()
 }
@@ -6201,6 +6205,7 @@ let scenarioBodies: [String: @MainActor () -> Void] = [
     "startup-discovery": scenario_startup_discovery,
     "launch-focus-and-resize": scenario_launch_focus_and_resize,
     "slow-focus-app": scenario_slow_focus_app,
+    "hung-launch": scenario_hung_launch,
     "held-key-across-overlay": scenario_held_key_across_overlay,
     "click-to-key-switch": scenario_click_to_key_switch,
     "move-duration-sweep": scenario_move_duration_sweep,
