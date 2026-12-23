@@ -108,7 +108,7 @@ callbacks.
 | --- | --- | --- |
 | R1 press to visible, beyond the hold delay | p99 <= 60 ms | `overlay_session_cost` from the overlay trace |
 | R2 event tap to main queue | p99 <= 5 ms | `overlay_session_cost` from the overlay trace |
-| R3 main run-loop stalls over 100 ms | 0 per day | `main_run_loop_stalled`: a run-loop observer times each pass, leaving out sleep |
+| R3 main run-loop stalls over 100 ms | 0 per day | `main_run_loop_stalled`: a run-loop observer times each pass, leaving out sleep; `cpuMilliseconds` far below `milliseconds` means it was waiting, not working |
 | R4 commit to focus, same desktop | p90 <= 150 ms, max <= 250 ms | `focus_commit_settled`: commit to the accepted focus report |
 | R5 focus after the desktop arrives | p90 <= 100 ms | `focus_commit_settled`: commit to the desktop-change notification and to focus |
 | R6 launch to ready | p90 <= 1 s | `launch_ready`, from the process start time |
