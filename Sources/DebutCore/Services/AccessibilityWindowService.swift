@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import AXPrivate
 import CoreGraphics
+import os
 import ScreenCaptureKit
 import Security
 
@@ -97,6 +98,12 @@ public final class AccessibilityWindowService: WindowService, @unchecked Sendabl
     /// running app's window list into a dictionary read.
     public var windowElementResolver: ((CGWindowID) -> AXUIElement?)?
     var makeKeyWindow: @Sendable (KeyWindowRequest) -> KeyWindowDelivery = FrontProcessManagement.makeKey
+
+    /// The two requests that wait for the window's app, replaceable so a test can hold its answer.
+    var raiseElement: @Sendable (AXUIElement) -> Bool = {
+        AXUIElementPerformAction($0, kAXRaiseAction as CFString) == .success
+    }
+    var pressCloseButton: @Sendable (AXUIElement) -> Bool = AccessibilityWindowService.pressCloseButton
 
     /// Replaces the running-app scan in tests. Production leaves this nil.
     var elementScanOverride: ((CGWindowID) -> AXUIElement?)?
@@ -1392,8 +1399,7 @@ public final class AccessibilityWindowService: WindowService, @unchecked Sendabl
     // MARK: - Window raise
 
     public func raiseWindow(windowID: CGWindowID) -> Bool {
-        guard let axWindow = resolveWindowElement(for: windowID) else { return false }
-        return AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString) == .success
+        resolveWindowElement(for: windowID).map(raiseElement) ?? false
     }
 
     /// Resolved here, sent from `raiseQueue`: the tracked elements belong to the main queue, but
@@ -1427,31 +1433,55 @@ public final class AccessibilityWindowService: WindowService, @unchecked Sendabl
             completion(raised, request.map(makeKey))
             return
         }
-        let tracked = windowElementResolver?(windowID)
-        let scans = tracked == nil && elementScanOverride == nil
-        let element = UncheckedSendableElement(element: tracked ?? elementScanOverride?(windowID))
-        raiseQueue.async { [weak self] in
-            let raised = (element.element
-                ?? (scans ? self?.axWindowElement(for: windowID, excludingOwnProcess: true) : nil))
-                .map { AXUIElementPerformAction($0, kAXRaiseAction as CFString) == .success }
-                ?? false
+        let findElement = deferredElementLookup(for: windowID)
+        let raise = raiseElement
+        raiseQueue.async {
+            let raised = findElement().map(raise) ?? false
             completion(raised, request.map(makeKey))
         }
     }
 
-    public func raiseTrackedWindow(windowID: CGWindowID) -> Bool {
+    public func raiseTrackedWindow(windowID: CGWindowID, waitingAtMost limit: DispatchTimeInterval) -> Bool? {
         guard let axWindow = windowElementResolver?(windowID) else { return false }
-        return AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString) == .success
+        if Self.isOwnWindow(windowID) { return raiseElement(axWindow) }
+        let element = UncheckedSendableElement(element: axWindow)
+        let raise = raiseElement
+        let answer = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let answered = DispatchSemaphore(value: 0)
+        raiseQueue.async {
+            let raised = element.element.map(raise)
+            answer.withLock { $0 = raised }
+            answered.signal()
+        }
+        _ = answered.wait(timeout: .now() + limit)
+        return answer.withLock { $0 }
     }
 
     /// Presses the window's native close button without terminating its owning app. Apps may not
     /// expose a close button (or may reject the press), so the result is reported to the caller
     /// rather than changing Debut's assignment until lifecycle reconciliation confirms the close.
     public func closeWindow(windowID: CGWindowID) -> Bool {
-        guard let axWindow = resolveWindowElement(for: windowID) else { return false }
+        resolveWindowElement(for: windowID).map(pressCloseButton) ?? false
+    }
+
+    public func closeWindow(windowID: CGWindowID, completion: @escaping @Sendable (Bool) -> Void) {
+        if Self.isOwnWindow(windowID) {
+            completion(closeWindow(windowID: windowID))
+            return
+        }
+        let findElement = deferredElementLookup(for: windowID)
+        let press = pressCloseButton
+        // Not `raiseQueue`: it is serial, so an app that never answers its close would hold up
+        // raising every other app's window.
+        ExternalCallScheduler.shared.schedule(on: .accessibility) {
+            completion(findElement().map(press) ?? false)
+        }
+    }
+
+    private static func pressCloseButton(of window: AXUIElement) -> Bool {
         var closeButtonRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(
-            axWindow,
+            window,
             kAXCloseButtonAttribute as CFString,
             &closeButtonRef
         ) == .success, let closeButtonRef else { return false }
@@ -1467,6 +1497,18 @@ public final class AccessibilityWindowService: WindowService, @unchecked Sendabl
         if let resolved = windowElementResolver?(windowID) { return resolved }
         if let scanOverride = elementScanOverride { return scanOverride(windowID) }
         return axWindowElement(for: windowID)
+    }
+
+    /// Reads the tracked element now, on the main queue that owns it, and leaves the scan of every
+    /// other app to whichever queue runs the lookup.
+    private func deferredElementLookup(for windowID: CGWindowID) -> @Sendable () -> AXUIElement? {
+        let tracked = windowElementResolver?(windowID)
+        let scans = tracked == nil && elementScanOverride == nil
+        let known = UncheckedSendableElement(element: tracked ?? elementScanOverride?(windowID))
+        return { [weak self] in
+            known.element
+                ?? (scans ? self?.axWindowElement(for: windowID, excludingOwnProcess: true) : nil)
+        }
     }
 
     private static func isOwnWindow(_ windowID: CGWindowID) -> Bool {

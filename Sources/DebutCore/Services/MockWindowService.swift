@@ -28,6 +28,10 @@ public final class MockWindowService: WindowService, @unchecked Sendable {
     private let frontRequests = FrontRequestSequence()
     public var closedWindowIDs: [CGWindowID] = []
     public var closeWindowResult: Bool = true
+    /// Holds the answer to each close until `answerHeldCloses`, the way an app busy with its own
+    /// save prompt does.
+    public var holdsCloseAnswers = false
+    private var heldCloseAnswers: [() -> Void] = []
     public var activatedBundleID: String?
     public var activatedPID: pid_t?
     public var frontedWindows: [FrontWindowRequest] = []
@@ -176,7 +180,7 @@ public final class MockWindowService: WindowService, @unchecked Sendable {
     /// focus actually applied.
     public var trackedRaisedWindowIDs: [CGWindowID] = []
 
-    public func raiseTrackedWindow(windowID: CGWindowID) -> Bool {
+    public func raiseTrackedWindow(windowID: CGWindowID, waitingAtMost limit: DispatchTimeInterval) -> Bool? {
         trackedRaisedWindowIDs.append(windowID)
         return true
     }
@@ -218,9 +222,16 @@ public final class MockWindowService: WindowService, @unchecked Sendable {
         raises.forEach { $0() }
     }
 
-    public func closeWindow(windowID: CGWindowID) -> Bool {
+    public func closeWindow(windowID: CGWindowID, completion: @escaping @Sendable (Bool) -> Void) {
         closedWindowIDs.append(windowID)
-        return closeWindowResult
+        let answer = { completion(self.closeWindowResult) }
+        if holdsCloseAnswers { heldCloseAnswers.append(answer) } else { answer() }
+    }
+
+    public func answerHeldCloses() {
+        let answers = heldCloseAnswers
+        heldCloseAnswers = []
+        answers.forEach { $0() }
     }
 
     public func frontWindow(windowID: CGWindowID, ownerPID: pid_t) -> Bool {

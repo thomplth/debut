@@ -2318,6 +2318,70 @@ struct SpaceControllerTests {
                 "Release must not replace the confirmation focus with the overlay selection")
     }
 
+    @Test("A save prompt that arrives before the app answers the close still yields the overlay")
+    func promptBeforeCloseAnswerYieldsOverlay() {
+        let (controller, windowService, keyboardService) = makeControllerShowingWindows([101])
+        windowService.holdsCloseAnswers = true
+
+        keyboardService.simulateEvent(.closeSelectedWindow)
+        controller.recordOverlayActionAttention(windowID: 909, ownerPID: 11)
+
+        #expect(!controller.isSpaceManagerVisible)
+        #expect(controller.isOverlaySessionYielded)
+    }
+
+    @Test("A new window from an app that refused a close does not yield the overlay")
+    func refusedCloseExpectsNoPrompt() {
+        let (controller, windowService, keyboardService) = makeControllerShowingWindows([101])
+        windowService.closeWindowResult = false
+
+        keyboardService.simulateEvent(.closeSelectedWindow)
+        controller.recordOverlayActionAttention(windowID: 909, ownerPID: 11)
+
+        #expect(controller.isSpaceManagerVisible)
+    }
+
+    @Test("Closing a window twice, both refused, does not leave the overlay expecting a prompt")
+    func repeatedRefusedCloseExpectsNoPrompt() {
+        let (controller, windowService, keyboardService) = makeControllerShowingWindows([101])
+        windowService.closeWindowResult = false
+        windowService.holdsCloseAnswers = true
+
+        keyboardService.simulateEvent(.closeSelectedWindow)
+        keyboardService.simulateEvent(.closeSelectedWindow)
+        windowService.answerHeldCloses()
+        controller.recordOverlayActionAttention(windowID: 909, ownerPID: 11)
+
+        #expect(controller.isSpaceManagerVisible)
+    }
+
+    @Test("A refused close leaves the app's earlier quit able to show its save prompt")
+    func refusedCloseKeepsEarlierQuit() {
+        let (controller, windowService, keyboardService) = makeControllerShowingWindows([101])
+        windowService.closeWindowResult = false
+
+        keyboardService.simulateEvent(.quitSelectedApp)
+        keyboardService.simulateEvent(.closeSelectedWindow)
+        controller.recordOverlayActionAttention(windowID: 909, ownerPID: 11)
+
+        #expect(controller.isOverlaySessionYielded)
+    }
+
+    private func makeControllerShowingWindows(
+        _ windowIDs: [CGWindowID]
+    ) -> (SpaceController, MockWindowService, MockKeyboardService) {
+        let (controller, windowService, keyboardService) = makeController()
+        for windowID in windowIDs {
+            controller.spaceManager.addWindow(
+                SpaceWindow(windowID: windowID, ownerBundleID: "com.a", ownerName: "A",
+                            windowTitle: "Unsaved", ownerPID: 11),
+                toSpaceID: controller.spaceManager.activeSpaceID
+            )
+        }
+        keyboardService.simulateEvent(.cmdTabHold)
+        return (controller, windowService, keyboardService)
+    }
+
     @Test("Attention from an unrelated app does not yield the overlay")
     func unrelatedAttentionDoesNotYieldOverlay() {
         let (controller, _, keyboardService) = makeController()

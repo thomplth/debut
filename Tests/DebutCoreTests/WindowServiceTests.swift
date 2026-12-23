@@ -890,7 +890,7 @@ struct WindowServiceTests {
     @Test("Close window records the targeted window")
     func closeWindow() {
         let svc = MockWindowService()
-        #expect(svc.closeWindow(windowID: 202))
+        svc.closeWindow(windowID: 202) { #expect($0) }
         #expect(svc.closedWindowIDs == [202])
     }
 
@@ -959,6 +959,32 @@ struct WindowServiceTests {
         }
 
         #expect(answered.withLock { $0 })
+    }
+
+    @MainActor
+    @Test("Debut's own window is raised ahead of a desktop's reveal, and closed, before returning")
+    func ownWindowRequestsRunOnCaller() {
+        let window = OffDesktopWindow()
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let windowID = CGWindowID(window.windowNumber)
+        let service = AccessibilityWindowService()
+        let element = AXUIElementCreateSystemWide()
+        service.windowElementResolver = { _ in element }
+        let ranOnMain = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+        service.raiseElement = { _ in
+            ranOnMain.withLock { $0.append(Thread.isMainThread) }
+            return true
+        }
+        service.pressCloseButton = service.raiseElement
+        let closed = OSAllocatedUnfairLock(initialState: false)
+
+        let raised = service.raiseTrackedWindow(windowID: windowID, waitingAtMost: .seconds(0))
+        service.closeWindow(windowID: windowID) { requested in closed.withLock { $0 = requested } }
+
+        #expect(raised == true)
+        #expect(closed.withLock { $0 })
+        #expect(ranOnMain.withLock { $0 } == [true, true])
     }
 
     @Test("Another app's window is raised off the caller")

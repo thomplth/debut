@@ -478,7 +478,8 @@ public protocol WindowService: Sendable {
     func raiseWindow(windowID: CGWindowID) -> Bool
     /// Raises the window only through an element already held for it, and never searches for
     /// one. For a window on a desktop that is not showing, a search cannot find it anyway.
-    func raiseTrackedWindow(windowID: CGWindowID) -> Bool
+    /// Nil when the app had not answered within `limit`. The raise still reaches it later.
+    func raiseTrackedWindow(windowID: CGWindowID, waitingAtMost limit: DispatchTimeInterval) -> Bool?
     /// Raises without holding the caller. An Accessibility message waits for the owning app, and
     /// an app that was just fronted answers only after its own activation work, which held the
     /// main queue — and the switcher's fade queued behind it — for up to 577ms (KHA-856).
@@ -491,8 +492,9 @@ public protocol WindowService: Sendable {
         thenMakingKey request: KeyWindowRequest?,
         completion: @escaping @Sendable (Bool, KeyWindowDelivery?) -> Void
     )
-    /// Performs the target window's accessibility close action when the app exposes one.
-    func closeWindow(windowID: CGWindowID) -> Bool
+    /// Performs the target window's accessibility close action when the app exposes one, without
+    /// holding the caller while the app answers. `completion` may run on any queue.
+    func closeWindow(windowID: CGWindowID, completion: @escaping @Sendable (Bool) -> Void)
     /// Makes one window's process frontmost through the window server, naming the window so the
     /// chosen one arrives in front rather than whichever the app last used.
     ///
@@ -564,7 +566,7 @@ public extension WindowService {
     }
 
     /// Conformers that keep no elements have no cheaper path than their ordinary raise.
-    func raiseTrackedWindow(windowID: CGWindowID) -> Bool {
+    func raiseTrackedWindow(windowID: CGWindowID, waitingAtMost limit: DispatchTimeInterval) -> Bool? {
         raiseWindow(windowID: windowID)
     }
 
@@ -598,7 +600,9 @@ public extension WindowService {
     func listDisqualifiedWindows() -> [CGWindowID: WindowDisqualification] { [:] }
     func listAXContradictedWindowIDs() -> Set<CGWindowID> { [] }
     func listWindowServerVerdicts() -> WindowServerVerdicts { WindowServerVerdicts() }
-    func closeWindow(windowID: CGWindowID) -> Bool { false }
+    func closeWindow(windowID: CGWindowID, completion: @escaping @Sendable (Bool) -> Void) {
+        completion(false)
+    }
     func frontWindowWithTrace(
         windowID: CGWindowID,
         ownerPID: pid_t

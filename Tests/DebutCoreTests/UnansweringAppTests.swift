@@ -1,5 +1,6 @@
 import ApplicationServices
 import Foundation
+import os
 import Testing
 @testable import DebutCore
 
@@ -10,7 +11,10 @@ private final class UnansweringApp: @unchecked Sendable {
     private let lock = NSLock()
     private var timeouts = 0
 
+    private var answerCount = 0
+
     var timedOut: Bool { lock.withLock { timeouts > 0 } }
+    var answers: Int { lock.withLock { answerCount } }
 
     func startAnswering() {
         for _ in 0..<16 { gate.signal() }
@@ -21,6 +25,7 @@ private final class UnansweringApp: @unchecked Sendable {
             lock.withLock { timeouts += 1 }
             return false
         }
+        lock.withLock { answerCount += 1 }
         return true
     }
 }
@@ -39,11 +44,75 @@ struct UnansweringAppTests {
         return await condition()
     }
 
+    private func windowService(for app: UnansweringApp) -> AccessibilityWindowService {
+        let service = AccessibilityWindowService()
+        let element = AXUIElementCreateApplication(self.app.pid)
+        service.windowElementResolver = { _ in element }
+        service.raiseElement = { _ in app.waitForAnswer() }
+        service.pressCloseButton = { _ in app.waitForAnswer() }
+        return service
+    }
+
     @MainActor
     private func productionService() -> WindowDiscoveryService {
         let windowService = MockWindowService()
         windowService.apps = [app]
         return WindowDiscoveryService(windowService: windowService)
+    }
+
+    @Test("Preparing a window's desktop moves on when its app does not answer in time")
+    @MainActor
+    func raiseBeforeRevealIsBounded() async {
+        let slowApp = UnansweringApp()
+        let service = windowService(for: slowApp)
+
+        let raised = service.raiseTrackedWindow(windowID: 7, waitingAtMost: .milliseconds(50))
+        slowApp.startAnswering()
+
+        #expect(raised == nil)
+        #expect(await waitUntil { slowApp.answers == 1 })
+        #expect(!slowApp.timedOut)
+    }
+
+    @Test("A window whose app answers is raised before its desktop is shown")
+    @MainActor
+    func answeredRaisePrecedesReveal() {
+        let app = UnansweringApp()
+        app.startAnswering()
+
+        let raised = windowService(for: app).raiseTrackedWindow(windowID: 7, waitingAtMost: .seconds(10))
+
+        #expect(raised == true)
+    }
+
+    @Test("Closing a window does not wait for its app to answer")
+    @MainActor
+    func closeDoesNotWait() async {
+        let slowApp = UnansweringApp()
+        let service = windowService(for: slowApp)
+        let requested = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+
+        service.closeWindow(windowID: 7) { answer in requested.withLock { $0 = answer } }
+        slowApp.startAnswering()
+
+        #expect(await waitUntil { requested.withLock { $0 } == true })
+        #expect(!slowApp.timedOut)
+    }
+
+    @Test("An app that does not answer a close does not hold up raising another app's window")
+    @MainActor
+    func unansweredCloseLeavesRaisesFree() async {
+        let slowApp = UnansweringApp()
+        let service = windowService(for: slowApp)
+        service.raiseElement = { _ in true }
+
+        service.closeWindow(windowID: 7) { _ in }
+        let raised = service.raiseTrackedWindow(windowID: 8, waitingAtMost: .seconds(1))
+        slowApp.startAnswering()
+
+        #expect(raised == true)
+        #expect(await waitUntil { slowApp.answers == 1 })
+        #expect(!slowApp.timedOut)
     }
 
     @Test("Tracking a window does not wait for its app to answer")

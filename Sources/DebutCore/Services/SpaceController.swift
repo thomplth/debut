@@ -265,9 +265,10 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
     /// Q and W only request a lifecycle change. Keep the request separate from both the
     /// assignment model and overlay presentation so a sheet can temporarily take over without
     /// pretending its document or process has disappeared.
-    private struct PendingOverlayAction {
+    private struct PendingOverlayAction: Sendable {
         enum Kind: Equatable { case closeWindow, quitApplication }
 
+        let id = UUID()
         let kind: Kind
         let sourceWindowID: CGWindowID
         let fallbackLocation: DesktopLocation?
@@ -344,7 +345,8 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
     /// change shows that the commit's switch has left it.
     private var pendingShowingDesktopRemovals: Set<UUID> = []
     private var isStageStackCommitInFlight = false
-    private var pendingOverlayActions: [pid_t: PendingOverlayAction] = [:]
+    /// Oldest first. A refused close must not take an earlier request to the same app with it.
+    private var pendingOverlayActions: [pid_t: [PendingOverlayAction]] = [:]
 
     public private(set) var isSpaceManagerVisible: Bool = false {
         didSet {
@@ -1948,12 +1950,18 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
         focusRequest = (windowID: windowID, ownerPID: ownerPID, at: clock())
     }
 
+    /// Raising before the reveal is worth a short wait, or the desktop shows the wrong window
+    /// first. Apps answer in 1-15ms; past this the wait would itself be a visible stall.
+    private static let raiseBeforeRevealLimit = DispatchTimeInterval.milliseconds(50)
+
     private func prepareHiddenDesktop(forWindow windowID: CGWindowID, inSpaceID spaceID: UUID,
                                       desktopID: CGSSpaceID, switcher: any SpaceSwitching) {
-        let raised = windowService.raiseTrackedWindow(windowID: windowID)
+        let raised = windowService.raiseTrackedWindow(
+            windowID: windowID, waitingAtMost: Self.raiseBeforeRevealLimit
+        )
         diag.report("space_window_raised_before_reveal", details: [
             "windowID": "\(windowID)",
-            "accepted": "\(raised)",
+            "accepted": raised.map(String.init) ?? "unanswered",
         ])
         seedFrontProcess(forWindow: windowID, inSpaceID: spaceID, desktopID: desktopID,
                          switcher: switcher)
@@ -4391,9 +4399,7 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
         for space in spaceManager.allSpaces {
             spaceManager.removeWindow(windowID: windowID, fromSpaceID: space.id)
         }
-        pendingOverlayActions = pendingOverlayActions.filter { _, action in
-            !(action.kind == .closeWindow && action.sourceWindowID == windowID)
-        }
+        removePendingOverlayActions { $0.kind == .closeWindow && $0.sourceWindowID == windowID }
         guard existed else { return }
         delegate?.spaceControllerDidMutateState(self)
         handleLiveWindowsRemoved()
@@ -4402,7 +4408,7 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
     /// A focused/created modal belonging to an outstanding Q/W request temporarily owns the
     /// interaction. The overlay yields, but its staged moves remain intact until release.
     public func recordOverlayActionAttention(windowID: CGWindowID, ownerPID: pid_t) {
-        guard let action = pendingOverlayActions[ownerPID],
+        guard let action = pendingOverlayActions[ownerPID]?.last,
               windowID != action.sourceWindowID
         else { return }
         pendingOverlayActions.removeValue(forKey: ownerPID)
@@ -4709,11 +4715,11 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
 
         let requested = windowService.terminateApp(pid: ownerPID)
         if requested {
-            pendingOverlayActions[ownerPID] = PendingOverlayAction(
+            pendingOverlayActions[ownerPID, default: []].append(PendingOverlayAction(
                 kind: .quitApplication,
                 sourceWindowID: window.windowID,
                 fallbackLocation: spaceSwitcher?.desktopLocation(forWindow: window.windowID)
-            )
+            ))
         }
         diag.report("quit_selected_app", details: [
             "windowID": "\(window.windowID)",
@@ -4733,8 +4739,8 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
         ])
     }
 
-    /// The accessibility close action belongs to the selected window, not its owning app. Its
-    /// Boolean result means only that the request was accepted; destruction remains a separate
+    /// The accessibility close action belongs to the selected window, not its owning app. An
+    /// accepted close means only that the app took the request; destruction remains a separate
     /// lifecycle event because the app may put a confirmation sheet in between.
     private func closeSelectedWindow() {
         guard isSpaceManagerVisible,
@@ -4743,21 +4749,38 @@ public final class SpaceController: KeyboardEventDelegate, @unchecked Sendable {
         guard space.windows.indices.contains(selectedWindowIndex) else { return }
         let window = space.windows[selectedWindowIndex]
 
-        let requested = windowService.closeWindow(windowID: window.windowID)
-        if requested, let ownerPID = window.ownerPID {
-            pendingOverlayActions[ownerPID] = PendingOverlayAction(
-                kind: .closeWindow,
-                sourceWindowID: window.windowID,
-                fallbackLocation: spaceSwitcher?.desktopLocation(forWindow: window.windowID)
-            )
-        }
         diag.report("close_selected_window", details: [
             "windowID": "\(window.windowID)",
             "bundleID": window.ownerBundleID,
             "cardLabel": window.displayTitle,
-            "requested": "\(requested)",
             "removed": "false",
         ])
+        // Recorded before the app answers: one that puts up a save prompt can show it first, and
+        // `recordOverlayActionAttention` ignores a prompt no pending action expects.
+        let action = PendingOverlayAction(
+            kind: .closeWindow,
+            sourceWindowID: window.windowID,
+            fallbackLocation: spaceSwitcher?.desktopLocation(forWindow: window.windowID)
+        )
+        if let ownerPID = window.ownerPID {
+            pendingOverlayActions[ownerPID, default: []].append(action)
+        }
+        windowService.closeWindow(windowID: window.windowID) { [weak self] requested in
+            guard !requested else { return }
+            let refuse: @Sendable () -> Void = { [weak self] in self?.closeWasRefused(action) }
+            if Thread.isMainThread { refuse() } else { DispatchQueue.main.async(execute: refuse) }
+        }
+    }
+
+    private func closeWasRefused(_ action: PendingOverlayAction) {
+        diag.report("close_selected_window_refused", details: ["windowID": "\(action.sourceWindowID)"])
+        removePendingOverlayActions { $0.id == action.id }
+    }
+
+    private func removePendingOverlayActions(where isResolved: (PendingOverlayAction) -> Bool) {
+        pendingOverlayActions = pendingOverlayActions
+            .mapValues { $0.filter { !isResolved($0) } }
+            .filter { !$0.value.isEmpty }
     }
 }
 

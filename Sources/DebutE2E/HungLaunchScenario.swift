@@ -3,6 +3,13 @@ import ApplicationServices
 import CoreGraphics
 import DebutCore
 
+func healthEvents() -> [[String: String]] {
+    let healthFile = DebutCore.applicationSupportDirectory.appendingPathComponent("health.jsonl")
+    return ((try? String(contentsOf: healthFile, encoding: .utf8)) ?? "")
+        .split(separator: "\n")
+        .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: String] }
+}
+
 /// Debut asked each launching app to report its windows from the main thread, with macOS's default
 /// 1.5s wait, so an app that hung while starting froze the switcher with it.
 @MainActor
@@ -18,14 +25,6 @@ func scenario_hung_launch() {
     /// Below the 1.5s a single unanswered registration used to hold the main thread, and above
     /// what a loaded runner adds to ordinary work.
     let unansweredRegistrationMilliseconds = 1_400.0
-
-    let healthFile = DebutCore.applicationSupportDirectory.appendingPathComponent("health.jsonl")
-
-    func healthEvents() -> [[String: String]] {
-        ((try? String(contentsOf: healthFile, encoding: .utf8)) ?? "")
-            .split(separator: "\n")
-            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: String] }
-    }
 
     guard let bundle = HungLaunchFixture.makeBundle() else {
         skipAll("The hung-launch fixture bundle could not be written")

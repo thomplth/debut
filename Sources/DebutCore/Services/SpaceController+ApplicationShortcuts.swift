@@ -97,7 +97,7 @@ extension SpaceController {
         }
         applicationRevealCompanions = (Set(companions), clock())
         for windowID in companions {
-            _ = windowService.raiseTrackedWindow(windowID: windowID)
+            _ = windowService.raiseTrackedWindow(windowID: windowID, waitingAtMost: .seconds(0))
         }
         switchToSpace(id: destinationID, raiseWindowID: reveal.focusWindowID,
                       trigger: .applicationShortcut)

@@ -6206,6 +6206,7 @@ let scenarioBodies: [String: @MainActor () -> Void] = [
     "launch-focus-and-resize": scenario_launch_focus_and_resize,
     "slow-focus-app": scenario_slow_focus_app,
     "hung-launch": scenario_hung_launch,
+    "stopped-app-window-actions": scenario_stopped_app_window_actions,
     "held-key-across-overlay": scenario_held_key_across_overlay,
     "click-to-key-switch": scenario_click_to_key_switch,
     "move-duration-sweep": scenario_move_duration_sweep,
