@@ -87,12 +87,14 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
 
     /// Production's lane for discovery reads. Tests construct the service through the internal
     /// initializer, which keeps these reads synchronous unless a test substitutes its own.
-    static func scheduleDiscoveryReadOffMain(
+    ///
+    /// The WindowServer lane, like the activation and desktop snapshots: a slow app can hold
+    /// a worker for a full read, and the focus probes' lane must stay free for activation.
+    static func scheduleReadOffMain(
+        on lane: ExternalCallScheduler.Lane = .windowServer,
         _ read: @escaping @Sendable () -> @Sendable () -> Void
     ) {
-        // The WindowServer lane, like the activation and desktop snapshots: a slow app can hold
-        // a worker for a full read, and the focus probes' lane must stay free for activation.
-        ExternalCallScheduler.shared.schedule(on: .windowServer) {
+        ExternalCallScheduler.shared.schedule(on: lane) {
             let apply = read()
             DispatchQueue.main.async(
                 qos: EventTapKeyboardService.deliveryQualityOfService,
@@ -133,6 +135,7 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
     private let focusProbeScheduler: FocusProbeScheduler
     private let activationSnapshotScheduler: ActivationSnapshotScheduler
     private let discoveryReadScheduler: DiscoveryReadScheduler
+    private let appReads: PerAppReadQueue
     private let frontmostPIDProvider: @Sendable () -> pid_t?
     private let launchDiscoveryDelay: TimeInterval
     private let processExitMonitor: any ProcessExitMonitoring
@@ -152,6 +155,17 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
     /// so this never reaches state.json.
     public private(set) var armedWindowIDs: Set<CGWindowID> = []
     public private(set) var unarmedWindowIDs: Set<CGWindowID> = []
+
+    private struct ArmingAttempt: Equatable {
+        let pid: pid_t
+        let number: Int
+    }
+
+    private var armingAttempts: [CGWindowID: ArmingAttempt] = [:]
+    private var armingAttemptCount = 0
+    /// Destroy notifications for elements no tracked window has yet, kept while their app still
+    /// has a window arming: that window's element may be one of these once its answer lands.
+    private var destroyedWhileArming: [pid_t: [AXUIElement]] = [:]
     private var windowOwnerPIDs: [CGWindowID: pid_t] = [:] {
         didSet {
             guard windowOwnerPIDs.count != oldValue.count
@@ -246,6 +260,13 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
     /// Replaces the AX size read in tests. Production leaves this nil.
     var windowSizeReader: ((AXUIElement) -> CGSize?)?
 
+    /// Replaces the AX title read in tests. Production leaves this nil.
+    var windowTitleReader: ((AXUIElement) -> String?)?
+
+    func isObservingWindowCreation(pid: pid_t) -> Bool {
+        windowCreationObservedPIDs.contains(pid)
+    }
+
     /// Replaces the AX focus-observer registration in tests. Production leaves this nil.
     var focusObserverRegistrationOverride: ((pid_t) -> AXError)?
 
@@ -293,6 +314,7 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
     /// The app a refused registration is still retrying for, and how many retries it has spent.
     private var pendingFocusObserverPID: pid_t?
     private var focusObserverAttempt = 0
+    private var focusObserverRequest = 0
     private var activationProbeGeneration = 0
     private var activatedPID: pid_t?
     private var focusChangeProbeGeneration = 0
@@ -368,7 +390,8 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         self.init(
             windowService: windowService,
             focusedWindowProvider: focusedWindowProvider,
-            discoveryReadScheduler: { read in Self.scheduleDiscoveryReadOffMain(read) },
+            discoveryReadScheduler: { read in Self.scheduleReadOffMain(read) },
+            appReadScheduler: { read in Self.scheduleReadOffMain(on: .appTracking, read) },
             frontmostPIDProvider: frontmostPIDProvider,
             launchDiscoveryDelay: launchDiscoveryDelay,
             processExitMonitor: ProcessExitMonitor(),
@@ -382,6 +405,7 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         focusProbeScheduler: FocusProbeScheduler? = nil,
         activationSnapshotScheduler: ActivationSnapshotScheduler? = nil,
         discoveryReadScheduler: DiscoveryReadScheduler? = nil,
+        appReadScheduler: @escaping PerAppReadQueue.Scheduler = { read in read()() },
         frontmostPIDProvider: (@Sendable () -> pid_t?)? = nil,
         launchDiscoveryDelay: TimeInterval = 0.5,
         processExitMonitor: any ProcessExitMonitoring,
@@ -394,6 +418,7 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         self.windowServerEvents = windowServerEvents
         self.uptime = uptime
         self.discoveryReadScheduler = discoveryReadScheduler ?? { read in read()() }
+        self.appReads = PerAppReadQueue(schedule: appReadScheduler)
         if let activationSnapshotScheduler {
             self.activationSnapshotScheduler = activationSnapshotScheduler
         } else if focusProbeScheduler != nil || focusedWindowProvider != nil {
@@ -781,6 +806,8 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         knownWindowIDs.removeAll()
         armedWindowIDs.removeAll()
         unarmedWindowIDs.removeAll()
+        armingAttempts.removeAll()
+        destroyedWhileArming.removeAll()
         windowOwnerPIDs.removeAll()
         trackedWindowElements.removeAll()
         monitoredProcessIDs.removeAll()
@@ -825,9 +852,47 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         if armedWindowIDs.contains(windowID), windowOwnerPIDs[windowID] == pid,
            trackedWindowElements[windowID] != nil { return }
 
+        guard armingAttempts[windowID]?.pid != pid else { return }
+
         windowOwnerPIDs[windowID] = pid
-        let element = windowElementOverride?(windowID, pid) ?? axWindowElement(for: windowID, pid: pid)
-        let outcome = armingOverride?(windowID, pid) ?? armWindow(windowID: windowID, pid: pid)
+        armingAttemptCount += 1
+        let attempt = ArmingAttempt(pid: pid, number: armingAttemptCount)
+        armingAttempts[windowID] = attempt
+
+        let readElement = UncheckedSendable(windowElementOverride ?? Self.axWindowElement)
+        let arm = UncheckedSendable(armingOverride)
+        let registration = arm.value == nil ? lifecycleRegistration(for: pid) : nil
+        appReads.enqueue(for: pid) {
+            let element = UncheckedSendable(readElement.value(windowID, pid))
+            let result = arm.value.map { LifecycleRegistration.Result(arming: $0(windowID, pid)) }
+                ?? registration?.registerWindowLifecycle()
+                ?? LifecycleRegistration.Result(arming: .observerUnavailable)
+            return { [weak self] in
+                guard let self else { return }
+                if let registration, let creation = result.creation {
+                    self.recordWindowCreationRegistration(creation, by: registration)
+                }
+                self.finishArming(windowID: windowID, attempt: attempt, element: element.value,
+                                  outcome: result.arming)
+            }
+        }
+    }
+
+    private func finishArming(
+        windowID: CGWindowID,
+        attempt: ArmingAttempt,
+        element: AXUIElement?,
+        outcome: WindowArmingOutcome
+    ) {
+        // The window was destroyed, its app exited or tracking was reset while the app was asked.
+        guard armingAttempts[windowID] == attempt else { return }
+        let pid = attempt.pid
+        armingAttempts.removeValue(forKey: windowID)
+        let isAlreadyDestroyed = element.map { destroyedWhileArming[pid]?.contains($0) == true } ?? false
+        if !armingAttempts.values.contains(where: { $0.pid == pid }) {
+            destroyedWhileArming.removeValue(forKey: pid)
+        }
+
         guard outcome == .armed else {
             // Leaving the window out of armedWindowIDs is what allows the next
             // activation to retry. Recording it as tracked regardless is what
@@ -841,43 +906,81 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         armedWindowIDs.insert(windowID)
         unarmedWindowIDs.remove(windowID)
         knownWindowIDs.insert(windowID)
+        if isAlreadyDestroyed, let element { handleWindowDestroyed(element: element) }
     }
 
-    /// Arming needs no per-window element: the registration below is on the application, and
+    /// Asks one app to report its windows' lifecycle. Every registration waits for the app to
+    /// answer, 1.5s by default for one that has stopped, so it belongs in `appReads`.
+    ///
+    /// Arming needs no per-window element: the registration is on the application, and
     /// `kAXWindows` cannot see a window on a desktop that is not showing, so requiring one
     /// would fail on exactly the windows that are hardest to discover.
-    private func armWindow(windowID: CGWindowID, pid: pid_t) -> WindowArmingOutcome {
-        guard let observer = getOrCreateObserver(for: pid) else { return .observerUnavailable }
-
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        let lifecycleTarget = Self.lifecycleNotificationTarget(for: pid)
-        let destroyed = AXObserverAddNotification(
-            observer,
-            lifecycleTarget,
-            kAXUIElementDestroyedNotification as CFString,
-            selfPtr
-        )
-        // Unlike a disposable child-window registration, an existing application-level
-        // registration remains authoritative when macOS recycles a window identity.
-        guard destroyed == .success || destroyed == .notificationAlreadyRegistered else {
-            return .notificationRejected(destroyed.rawValue)
+    private struct LifecycleRegistration: @unchecked Sendable {
+        struct Creation: Sendable {
+            let window: AXError
+            /// Nil when the app refused the window registration, which is retried with this one.
+            let sheet: AXError?
         }
-        // A stale title is cosmetic, so it never gates tracking. Neither is a stale size,
-        // which only decides how wide the window's card is drawn.
-        _ = AXObserverAddNotification(
-            observer,
-            lifecycleTarget,
-            kAXTitleChangedNotification as CFString,
-            selfPtr
-        )
-        _ = AXObserverAddNotification(
-            observer,
-            lifecycleTarget,
-            kAXWindowResizedNotification as CFString,
-            selfPtr
-        )
-        _ = registerWindowCreationNotifications(for: pid)
-        return .armed
+
+        struct Result: Sendable {
+            let arming: WindowArmingOutcome
+            var creation: Creation?
+        }
+
+        let pid: pid_t
+        let observer: AXObserver
+        let context: UnsafeMutableRawPointer
+
+        func registerWindowLifecycle() -> Result {
+            let target = boundedTarget()
+            let destroyed = add(kAXUIElementDestroyedNotification, on: target)
+            // Unlike a disposable child-window registration, an existing application-level
+            // registration remains authoritative when macOS recycles a window identity.
+            guard destroyed == .success || destroyed == .notificationAlreadyRegistered else {
+                return Result(arming: .notificationRejected(destroyed.rawValue))
+            }
+            // A stale title is cosmetic, so it never gates tracking. Neither is a stale size,
+            // which only decides how wide the window's card is drawn.
+            _ = add(kAXTitleChangedNotification, on: target)
+            _ = add(kAXWindowResizedNotification, on: target)
+            return Result(arming: .armed, creation: registerWindowCreation(on: target))
+        }
+
+        func registerWindowCreation() -> Creation {
+            registerWindowCreation(on: boundedTarget())
+        }
+
+        private func registerWindowCreation(on target: AXUIElement) -> Creation {
+            let window = add(kAXWindowCreatedNotification, on: target)
+            guard window == .success || window == .notificationAlreadyRegistered else {
+                return Creation(window: window, sheet: nil)
+            }
+            return Creation(window: window, sheet: add(kAXSheetCreatedNotification, on: target))
+        }
+
+        private func boundedTarget() -> AXUIElement {
+            WindowDiscoveryService.boundedApplicationElement(for: pid)
+        }
+
+        private func add(_ notification: String, on target: AXUIElement) -> AXError {
+            AXObserverAddNotification(observer, target, notification as CFString, context)
+        }
+    }
+
+    private func lifecycleRegistration(for pid: pid_t) -> LifecycleRegistration? {
+        getOrCreateObserver(for: pid).map {
+            LifecycleRegistration(
+                pid: pid,
+                observer: $0,
+                context: Unmanaged.passUnretained(self).toOpaque()
+            )
+        }
+    }
+
+    private static func boundedApplicationElement(for pid: pid_t) -> AXUIElement {
+        let application = lifecycleNotificationTarget(for: pid)
+        AXUIElementSetMessagingTimeout(application, AccessibilityWindowService.sweepReadTimeout)
+        return application
     }
 
     private func reportOptionalLifecycleRegistration(
@@ -963,8 +1066,27 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
               !windowCreationObservedPIDs.contains(pid)
         else { return }
 
-        let result = windowCreationObserverRegistrationOverride?(pid)
-            ?? registerWindowCreationNotifications(for: pid)
+        let register = UncheckedSendable(windowCreationObserverRegistrationOverride)
+        let registration = register.value == nil ? lifecycleRegistration(for: pid) : nil
+        appReads.enqueue(for: pid) {
+            let creation = register.value.map { LifecycleRegistration.Creation(window: $0(pid), sheet: nil) }
+                ?? registration?.registerWindowCreation()
+                ?? LifecycleRegistration.Creation(window: .cannotComplete, sheet: nil)
+            return { [weak self] in
+                guard let self else { return }
+                if let registration {
+                    guard self.perAppObservers[pid] === registration.observer else { return }
+                    self.reportWindowCreationRefusals(creation, pid: pid)
+                }
+                self.finishWindowCreationObserverInstall(for: pid, attempt: attempt, result: creation.window)
+            }
+        }
+    }
+
+    private func finishWindowCreationObserverInstall(for pid: pid_t, attempt: Int, result: AXError) {
+        // A window armed meanwhile registers creation too, and a process exit abandons the attempt.
+        guard pendingWindowCreationObserverAttempts[pid] == attempt else { return }
+
         guard result != .success, result != .notificationAlreadyRegistered else {
             windowCreationObservedPIDs.insert(pid)
             pendingWindowCreationObserverAttempts.removeValue(forKey: pid)
@@ -999,37 +1121,27 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         }
     }
 
-    private func registerWindowCreationNotifications(for pid: pid_t) -> AXError {
-        guard let observer = getOrCreateObserver(for: pid) else { return .cannotComplete }
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        let lifecycleTarget = Self.lifecycleNotificationTarget(for: pid)
-        let windowCreated = AXObserverAddNotification(
-            observer,
-            lifecycleTarget,
-            kAXWindowCreatedNotification as CFString,
-            selfPtr
-        )
+    private func recordWindowCreationRegistration(
+        _ creation: LifecycleRegistration.Creation,
+        by registration: LifecycleRegistration
+    ) {
+        let pid = registration.pid
+        guard perAppObservers[pid] === registration.observer else { return }
+        reportWindowCreationRefusals(creation, pid: pid)
+        guard creation.window == .success || creation.window == .notificationAlreadyRegistered else { return }
+        windowCreationObservedPIDs.insert(pid)
+        pendingWindowCreationObserverAttempts.removeValue(forKey: pid)
+    }
+
+    private func reportWindowCreationRefusals(_ creation: LifecycleRegistration.Creation, pid: pid_t) {
         reportOptionalLifecycleRegistration(
-            windowCreated,
+            creation.window,
             notification: kAXWindowCreatedNotification,
             pid: pid
         )
-        let sheetCreated = AXObserverAddNotification(
-            observer,
-            lifecycleTarget,
-            kAXSheetCreatedNotification as CFString,
-            selfPtr
-        )
-        reportOptionalLifecycleRegistration(
-            sheetCreated,
-            notification: kAXSheetCreatedNotification,
-            pid: pid
-        )
-        if windowCreated == .success || windowCreated == .notificationAlreadyRegistered {
-            windowCreationObservedPIDs.insert(pid)
-            pendingWindowCreationObserverAttempts.removeValue(forKey: pid)
+        if let sheet = creation.sheet {
+            reportOptionalLifecycleRegistration(sheet, notification: kAXSheetCreatedNotification, pid: pid)
         }
-        return windowCreated
     }
 
     private func removeAppObserver(for pid: pid_t) {
@@ -1047,7 +1159,9 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         for windowID in ownedWindowIDs {
             windowOwnerPIDs.removeValue(forKey: windowID)
             trackedWindowElements.removeValue(forKey: windowID)
+            armingAttempts.removeValue(forKey: windowID)
         }
+        destroyedWhileArming.removeValue(forKey: pid)
 
         windowCreationObservedPIDs.remove(pid)
         pendingWindowCreationObserverAttempts.removeValue(forKey: pid)
@@ -1072,8 +1186,8 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         }
     }
 
-    private func axWindowElement(for windowID: CGWindowID, pid: pid_t) -> AXUIElement? {
-        let axApp = AXUIElementCreateApplication(pid)
+    private static func axWindowElement(for windowID: CGWindowID, pid: pid_t) -> AXUIElement? {
+        let axApp = boundedApplicationElement(for: pid)
         var windowsRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
               let axWindows = windowsRef as? [AXUIElement] else { return nil }
@@ -1087,7 +1201,13 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
     }
 
     func handleWindowDestroyed(element: AXUIElement) {
-        guard let windowID = trackedWindowID(for: element) else { return }
+        guard let windowID = trackedWindowID(for: element) else {
+            let pid = Self.ownerPID(of: element)
+            if armingAttempts.values.contains(where: { $0.pid == pid }) {
+                destroyedWhileArming[pid, default: []].append(element)
+            }
+            return
+        }
         let ownerPID = windowOwnerPIDs[windowID]
         if let ownerPID {
             retiredWindowOwners[windowID] = RetiredWindowRecord(
@@ -1101,6 +1221,7 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         knownWindowIDs.remove(windowID)
         armedWindowIDs.remove(windowID)
         unarmedWindowIDs.remove(windowID)
+        armingAttempts.removeValue(forKey: windowID)
         windowOwnerPIDs.removeValue(forKey: windowID)
         onWindowClosed?(windowID)
 
@@ -1586,7 +1707,8 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
             probeID: probeID,
             attempt: attempt,
             result: "detected",
-            extra: ["armed": "\(armedWindowIDs.contains(metadata.windowID))"]
+            extra: ["armed": armingAttempts[metadata.windowID] == nil
+                ? "\(armedWindowIDs.contains(metadata.windowID))" : "pending"]
         )
         let elapsedNanoseconds = DispatchTime.now().uptimeNanoseconds - pending.startedAt
         diag.report("window_creation_detected", details: [
@@ -1726,29 +1848,68 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         trackedWindowElements.first { CFEqual(element, $0.value) }?.key
     }
 
-    fileprivate func handleWindowTitleChanged(element: AXUIElement) {
-        guard let windowID = trackedWindowID(for: element) else { return }
+    private struct WindowReadKey: Hashable {
+        enum Attribute { case title, size }
+        let attribute: Attribute
+        let element: AXUIElement
+    }
 
-        // Read new title
+    private static func ownerPID(of element: AXUIElement) -> pid_t {
+        var pid: pid_t = 0
+        AXUIElementGetPid(element, &pid)
+        return pid
+    }
+
+    func handleWindowTitleChanged(element: AXUIElement) {
+        guard trackedWindowID(for: element) != nil else { return }
+        let window = UncheckedSendable(element)
+        let readTitle = UncheckedSendable(windowTitleReader ?? Self.axTitle)
+        appReads.enqueue(
+            for: Self.ownerPID(of: element),
+            key: WindowReadKey(attribute: .title, element: element)
+        ) {
+            let title = readTitle.value(window.value)
+            return { [weak self] in
+                guard let self, let title,
+                      let windowID = self.trackedWindowID(for: window.value)
+                else { return }
+                self.onWindowTitleChanged?(windowID, title)
+            }
+        }
+    }
+
+    private static func axTitle(of element: AXUIElement) -> String? {
+        AXUIElementSetMessagingTimeout(element, AccessibilityWindowService.sweepReadTimeout)
         var titleRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleRef) == .success,
-              let title = titleRef as? String else { return }
-        onWindowTitleChanged?(windowID, title)
+        guard AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleRef) == .success
+        else { return nil }
+        return titleRef as? String
     }
 
     /// A window's size only ever reaches the model through discovery, and resizing a window
     /// runs none of it — the card kept the shape the window had at the last app switch.
     func handleWindowResized(element: AXUIElement) {
-        // The notification hands over the window itself, so ask it which window it is rather
-        // than looking it up. A stored element is only ever recorded when `kAXWindows` could
-        // see the window, which depends on the desktop showing at the time it was armed.
-        var windowID: CGWindowID = 0
-        if _AXUIElementGetWindow(element, &windowID) != .success {
-            guard let tracked = trackedWindowID(for: element) else { return }
-            windowID = tracked
+        let window = UncheckedSendable(element)
+        let readSize = UncheckedSendable(windowSizeReader ?? Self.axSize)
+        appReads.enqueue(
+            for: Self.ownerPID(of: element),
+            key: WindowReadKey(attribute: .size, element: element)
+        ) {
+            // The notification hands over the window itself, so ask it which window it is rather
+            // than looking it up. A stored element is only ever recorded when `kAXWindows` could
+            // see the window, which depends on the desktop showing at the time it was armed.
+            AXUIElementSetMessagingTimeout(window.value, AccessibilityWindowService.sweepReadTimeout)
+            var namedWindowID: CGWindowID = 0
+            let isNamed = _AXUIElementGetWindow(window.value, &namedWindowID) == .success
+            let reportedWindowID = isNamed ? namedWindowID : nil
+            let size = readSize.value(window.value)
+            return { [weak self] in
+                guard let self, let size,
+                      let windowID = reportedWindowID ?? self.trackedWindowID(for: window.value)
+                else { return }
+                self.onWindowResized?(windowID, size)
+            }
         }
-        guard let size = windowSizeReader?(element) ?? Self.axSize(of: element) else { return }
-        onWindowResized?(windowID, size)
     }
 
     private static func axSize(of element: AXUIElement) -> CGSize? {
@@ -1791,13 +1952,37 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
     private func attemptFocusObserverInstall() {
         guard let pid = pendingFocusObserverPID else { return }
 
-        let result = registerFocusObserver(for: pid)
+        let request = focusObserverRequest
+        let register = UncheckedSendable(focusObserverRegistrationOverride)
+        let context = UncheckedSendable(Unmanaged.passUnretained(self).toOpaque())
+        appReads.enqueue(for: pid) {
+            let (result, observer) = register.value.map { ($0(pid), nil) }
+                ?? Self.registerFocusObserver(for: pid, context: context.value)
+            let registered = UncheckedSendable(observer)
+            return { [weak self] in
+                self?.finishFocusObserverInstall(for: pid, request: request, result: result,
+                                                 observer: registered.value)
+            }
+        }
+    }
+
+    private func finishFocusObserverInstall(
+        for pid: pid_t,
+        request: Int,
+        result: AXError,
+        observer: AXObserver?
+    ) {
+        guard focusObserverRequest == request, pendingFocusObserverPID == pid else { return }
         guard result != .success else {
             if focusObserverAttempt > 0 {
                 diag.report("focus_observer_registered", details: [
                     "pid": "\(pid)",
                     "attempts": "\(focusObserverAttempt + 1)",
                 ])
+            }
+            if let observer {
+                CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+                focusObserver = observer
             }
             pendingFocusObserverPID = nil
             observedPID = pid
@@ -1824,35 +2009,36 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         }
     }
 
-    private func registerFocusObserver(for pid: pid_t) -> AXError {
-        if let focusObserverRegistrationOverride {
-            return focusObserverRegistrationOverride(pid)
-        }
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+    private static func registerFocusObserver(
+        for pid: pid_t,
+        context: UnsafeMutableRawPointer
+    ) -> (AXError, AXObserver?) {
         var observer: AXObserver?
         let created = AXObserverCreate(pid, focusChangedCallback, &observer)
-        guard created == .success, let observer else { return created }
-
-        let axApp = AXUIElementCreateApplication(pid)
+        guard created == .success, let observer else { return (created, nil) }
         let added = AXObserverAddNotification(
             observer,
-            axApp,
+            boundedApplicationElement(for: pid),
             kAXFocusedWindowChangedNotification as CFString,
-            selfPtr
+            context
         )
-        guard added == .success else { return added }
-
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
-        self.focusObserver = observer
-        return .success
+        return (added, added == .success ? observer : nil)
     }
 
     private func removeFocusObserver() {
         if let observer = focusObserver, let pid = observedPID {
-            let axApp = AXUIElementCreateApplication(pid)
-            AXObserverRemoveNotification(observer, axApp, kAXFocusedWindowChangedNotification as CFString)
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+            let removed = UncheckedSendable(observer)
+            appReads.enqueue(for: pid) {
+                AXObserverRemoveNotification(
+                    removed.value,
+                    Self.boundedApplicationElement(for: pid),
+                    kAXFocusedWindowChangedNotification as CFString
+                )
+                return {}
+            }
         }
+        focusObserverRequest += 1
         focusObserver = nil
         observedPID = nil
         pendingFocusObserverPID = nil

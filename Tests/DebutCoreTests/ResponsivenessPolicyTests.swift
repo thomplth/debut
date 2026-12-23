@@ -28,6 +28,8 @@ struct ResponsivenessPolicyTests {
         #expect(scheduler.configuration(for: .accessibility).maximumConcurrency == 4)
         #expect(scheduler.configuration(for: .windowServer).qualityOfService == .userInitiated)
         #expect(scheduler.configuration(for: .windowServer).maximumConcurrency == 4)
+        #expect(scheduler.configuration(for: .appTracking).qualityOfService == .userInitiated)
+        #expect(scheduler.configuration(for: .appTracking).maximumConcurrency == 4)
         #expect(scheduler.configuration(for: .process).qualityOfService == .userInitiated)
         #expect(scheduler.configuration(for: .process).maximumConcurrency == 2)
     }

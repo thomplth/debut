@@ -30,6 +30,7 @@ final class ExternalCallScheduler: @unchecked Sendable {
     enum Lane: CaseIterable, Sendable {
         case accessibility
         case windowServer
+        case appTracking
         case process
     }
 
@@ -50,6 +51,10 @@ final class ExternalCallScheduler: @unchecked Sendable {
                 maximumConcurrency: 4
             ),
             .windowServer: Configuration(
+                qualityOfService: .userInitiated,
+                maximumConcurrency: 4
+            ),
+            .appTracking: Configuration(
                 qualityOfService: .userInitiated,
                 maximumConcurrency: 4
             ),
