@@ -27,6 +27,10 @@ Stable release notes start at the previous stable. Nightly notes and change
 detection use the last release on the first-parent history, including a stable
 publication, so unchanged commits do not produce repeated nightly releases.
 
+A scheduled nightly that fails only because GitHub had no free Mac is run again by
+`release-nightly-retry.yml`, up to four times with half an hour before each. It keeps
+the same commit and gates. A nightly with any job that ran and failed is left alone.
+
 The full label is stamped into `DebutCore.version`; the bundle's short version
 is numeric (for example, `0.5.0`). A separate integer `CFBundleVersion` starts at 10000 and
 increments for every publication across both channels. Each annotated tag records
