@@ -3652,12 +3652,18 @@ func scenario_system_duration_transition() {
             let focus = liveKeyboardFocus()
             return focus?.ownerPID == fixture.ownerPID && focus?.windowID == fixture.windowID
         }
-        let nativeRequestReported = readEvents().contains {
-            $0["event"] == "system_desktop_switch_requested"
-                && $0["windowID"] == String(fixture.windowID)
-        }
-        let nativeShortcut = readEvents().last {
-            $0["event"] == "desktop_switch_native_shortcut_posted"
+        var nativeRequestReported = false
+        var nativeShortcut: [String: String]?
+        _ = waitFor(timeout: 10) {
+            let reported = readEvents()
+            nativeRequestReported = nativeRequestReported || reported.contains {
+                $0["event"] == "system_desktop_switch_requested"
+                    && $0["windowID"] == String(fixture.windowID)
+            }
+            nativeShortcut = nativeShortcut ?? reported.last {
+                $0["event"] == "desktop_switch_native_shortcut_posted"
+            }
+            return nativeRequestReported && nativeShortcut != nil
         }
         let finalNativeFocus = liveKeyboardFocus()
         info("  System-duration transition: fixtureReady=\(nativeTransitionFixtureReady) "
