@@ -2430,17 +2430,23 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
 
     private func discoverLaunchedWindows(for pid: pid_t) {
         let windowService = windowService
+        let focusDeliveries = focusChangeDeliveryCount
         scheduleDiscoveryRead {
             let listedWindows = windowService.listWindows(ownerPIDs: [pid])
             let frontWindowID = windowService.frontmostWindowID(ownerPID: pid)
             return { [weak self] in
-                self?.applyLaunchedWindows(listedWindows, frontWindowID: frontWindowID, pid: pid)
+                self?.applyLaunchedWindows(
+                    listedWindows,
+                    frontWindowID: frontWindowID,
+                    pid: pid,
+                    focusDeliveries: focusDeliveries
+                )
             }
         }
     }
 
     private func applyLaunchedWindows(_ listedWindows: [WindowInfo], frontWindowID: CGWindowID?,
-                                      pid: pid_t) {
+                                      pid: pid_t, focusDeliveries: Int) {
         // Retirement is read at publication, not capture (KHA-789).
         let windows = excludingRetired(listedWindows)
         // Matching by window ID alone would trust stale bookkeeping from a process whose
@@ -2459,7 +2465,10 @@ public final class WindowDiscoveryService: NSObject, @unchecked Sendable {
         focusProbeScheduler(pid) { [weak self] probedWindowID in
             guard let self,
                   self.launchProbeGeneration == generation,
-                  self.frontmostPIDProvider() == pid
+                  self.frontmostPIDProvider() == pid,
+                  // An app slow to list its windows can take a second to get here, and a focus
+                  // change heard meanwhile is newer than both answers below.
+                  self.focusChangeDeliveryCount == focusDeliveries
             else { return }
             // A launching app keys each window as it opens, before Debut tracks it, so the focus
             // events naming them are dropped. Without an AX answer the window in front on screen

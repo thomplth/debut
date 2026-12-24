@@ -102,6 +102,7 @@ struct WindowServerFocusTests {
             windowService: windowService,
             focusProbeScheduler: probe.schedule,
             frontmostPIDProvider: frontmost.read,
+            launchDiscoveryDelay: 0,
             processExitMonitor: MockProcessExitMonitor(),
             windowServerEvents: events,
             uptime: uptime.read,
@@ -143,6 +144,32 @@ struct WindowServerFocusTests {
         harness.uptime.write(time)
         harness.frontmost.write(app.pid)
         harness.service.handleAppActivation(app)
+    }
+
+    @Test("A launched app's late focus answer does not undo a focus change that arrived meanwhile")
+    func lateLaunchAnswerYieldsToNewerFocus() throws {
+        let harness = try makeHarness()
+        harness.service.windowCreationObserverRegistrationOverride = { _ in .success }
+        harness.frontmost.write(dia.pid)
+
+        harness.service.handleAppLaunch(dia)
+        harness.events.send(.windowFocused, debutTab, at: 200)
+        harness.probe.resolve(pid: dia.pid, windowID: develop)
+
+        #expect(harness.activated.windowIDs == [debutTab])
+    }
+
+    @Test("A launched app's focus answer counts when no focus change arrived meanwhile")
+    func launchAnswerStandsAlone() throws {
+        let harness = try makeHarness()
+        harness.service.windowCreationObserverRegistrationOverride = { _ in .success }
+        harness.frontmost.write(dia.pid)
+
+        harness.events.send(.windowFocused, debutTab, at: 200)
+        harness.service.handleAppLaunch(dia)
+        harness.probe.resolve(pid: dia.pid, windowID: develop)
+
+        #expect(harness.activated.windowIDs == [debutTab, develop])
     }
 
     @Test("A focus change inside the frontmost app is credited when the app never answers its AX read")
