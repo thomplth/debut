@@ -58,6 +58,15 @@ public enum DebutGlyph {
         ])
     }
 
+    @MainActor
+    static func setMenuBarIcon(in button: NSStatusBarButton, blockedBy notice: ShortcutsBlockedNotice?) {
+        for case let icon as DebutMenuBarIconView in button.subviews {
+            icon.alphaValue = notice == nil ? 1 : 0.35
+        }
+        button.toolTip = notice?.title
+        button.setAccessibilityLabel(notice.map { "Debut, \($0.title)" } ?? "Debut")
+    }
+
     /// Drawn at the requested point size rather than scaled from a raster, so the same
     /// mark stays crisp in the menu bar and in the Settings header.
     public static func image(size: CGFloat) -> NSImage {

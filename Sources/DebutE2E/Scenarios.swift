@@ -54,6 +54,8 @@ let e2eScenarioCatalog: [E2EScenarioDescriptor] = [
           summary: "A persisted custom shortcut replaces Command-Tab"),
     .init(id: "held-key-across-overlay", group: .overlayInput, debut: .running,
           summary: "A key released while the overlay is open still types afterwards"),
+    .init(id: "blocked-shortcuts", group: .overlayInput, debut: .running,
+          summary: "Debut says why its shortcuts do nothing while another process holds Secure Input"),
     .init(id: "click-to-key-switch", group: .overlayInput, debut: .stopped,
           summary: "Command-Tab and an app shortcut give the keyboard to an app that keys its window only on a click"),
     .init(id: "navigation-controls", group: .desktopNavigation, debut: .stopped,

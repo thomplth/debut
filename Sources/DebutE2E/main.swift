@@ -6214,6 +6214,7 @@ let scenarioBodies: [String: @MainActor () -> Void] = [
     "hung-launch": scenario_hung_launch,
     "stopped-app-window-actions": scenario_stopped_app_window_actions,
     "held-key-across-overlay": scenario_held_key_across_overlay,
+    "blocked-shortcuts": scenario_blocked_shortcuts,
     "click-to-key-switch": scenario_click_to_key_switch,
     "move-duration-sweep": scenario_move_duration_sweep,
     "held-window-quick-switch": scenario_held_window_quick_switch,

@@ -3,10 +3,23 @@ import CoreGraphics
 import DockGlass
 import SwiftUI
 
+/// What the pill at the top of a display can say.
+public protocol HeaderPillContent: Sendable {
+    var title: String { get }
+    var accessibilityLabel: String { get }
+}
+
+/// Names no app: macOS reports whichever app is in front as the one holding Secure Input, even when
+/// a background process turned it on.
+struct ShortcutsBlockedNotice: HeaderPillContent {
+    let title = "Shortcuts blocked by an app’s password field"
+    var accessibilityLabel: String { title }
+}
+
 /// A desktop movement macOS has confirmed, reduced to the copy and display placement the
 /// transient indicator needs. Positions are one-based at this boundary so neither the view nor
 /// accessibility has to reinterpret a desktop index.
-public struct DesktopSwitchIndicatorPresentation: Equatable, Sendable {
+public struct DesktopSwitchIndicatorPresentation: Equatable, HeaderPillContent {
     public let stackID: String
     public let displayID: CGDirectDisplayID?
     public let displayName: String
@@ -85,7 +98,7 @@ public enum DesktopSwitchIndicatorPolicy {
 }
 
 public struct DesktopSwitchIndicatorView: View {
-    public let presentation: DesktopSwitchIndicatorPresentation
+    public let presentation: any HeaderPillContent
     public let glassStyle: GlassStyle
     public let dockGlassStyle: DockGlassStyle
     /// The window titles' halo, so the label stays as legible over clear glass as they are.
@@ -93,7 +106,7 @@ public struct DesktopSwitchIndicatorView: View {
     public let haloSize: CGFloat
 
     public init(
-        presentation: DesktopSwitchIndicatorPresentation,
+        presentation: any HeaderPillContent,
         glassStyle: GlassStyle,
         dockGlassStyle: DockGlassStyle = .native,
         haloStrength: Double = 0,
@@ -124,7 +137,7 @@ public struct DesktopSwitchIndicatorView: View {
 /// The hosted indicator plus the inset its glass needs to render, named so the panel can keep
 /// one hosting view and swap its root instead of rebuilding the glass on every hop.
 struct DesktopSwitchIndicatorPanelContent: View {
-    let presentation: DesktopSwitchIndicatorPresentation
+    let presentation: any HeaderPillContent
     let glassStyle: GlassStyle
     let dockGlassStyle: DockGlassStyle
     let haloStrength: Double
@@ -196,7 +209,7 @@ public final class DesktopSwitchIndicatorWindow: NSPanel {
     }
 
     public func present(
-        _ presentation: DesktopSwitchIndicatorPresentation,
+        _ presentation: any HeaderPillContent,
         on screen: NSScreen,
         glassStyle: GlassStyle,
         dockGlassStyle: DockGlassStyle = .native,

@@ -121,6 +121,12 @@ callbacks.
 | P4 GPU power added while the overlay is up | <= 0.3 W | `overlay_session_cost` GPU energy against the active intervals' rate |
 | P5 memory footprint | steady <= 200 MB, peak <= 250 MB, growth <= 10 MB/day | `health_rollup` footprint by process age |
 
+`shortcuts_unblocked` is not a goal but explains reports of dead shortcuts. Another process had
+Secure Input on for `seconds`, so macOS kept key presses from Debut's tap, and `attempted` says
+whether the user reached for a shortcut meanwhile. Holds under five seconds, as when typing a
+password, are not recorded. No app is named: macOS reports the front app as the holder even when a
+background process is.
+
 `health_rollup` intervals close at the first user action (a reveal, a desktop change, an
 accepted focus) an hour after they opened. A gap of ten minutes or more without one becomes its
 own `idle` interval, and a lock, display sleep or quit closes whatever is open, so locked time

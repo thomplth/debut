@@ -31,6 +31,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var tutorialViewModel: TutorialViewModel?
     private var coachmarkPopover: NSPopover?
     private var statusItem: NSStatusItem?
+    private let shortcutBlockMonitor = ShortcutBlockMonitor { event, details in
+        DiagnosticReporter.shared.report(event, level: .retained, details: details)
+    }
+    private lazy var shortcutsBlockedPill = DesktopSwitchIndicatorWindow()
     private var stateStore: StateStore?
     private var observingAccessibilityChanges = false
     private var windowDiscovery: WindowDiscoveryService?
@@ -639,6 +643,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         // first overlay does not reveal placeholders and then flash as captures arrive.
         controller.prewarmWindowPreviews()
 
+        observeShortcutBlocks()
+
         diag.report("controller_setup", details: [
             "eventTapStarted": "\(controller.keyboardServiceStarted)",
             "eventTapRunning": "\(keyboardService.isRunning)",
@@ -754,9 +760,55 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         windowDiscovery?.refreshDesktopAssignmentsInBackground()
     }
 
+    private func observeShortcutBlocks() {
+        shortcutBlockMonitor.onBlockedChanged = { [weak self] isBlocked in
+            guard let self else { return }
+            if let menu = statusItem?.menu { Self.showShortcutsBlocked(isBlocked, in: menu) }
+            if let button = statusItem?.button {
+                DebutGlyph.setMenuBarIcon(in: button, blockedBy: isBlocked ? ShortcutsBlockedNotice() : nil)
+            }
+            keyboardService?.onModifierPressed = isBlocked ? announceModifierPress : nil
+            if !isBlocked { shortcutsBlockedPill.hideImmediately() }
+        }
+        shortcutBlockMonitor.onAttemptWhileBlocked = { [weak self] in self?.showShortcutsBlockedPill() }
+        let subscribed = shortcutBlockMonitor.start()
+        diag.report("secure_input_observed", details: [
+            "events": subscribed.map(String.init).joined(separator: ","),
+        ])
+    }
+
+    private var announceModifierPress: @Sendable () -> Void {
+        { [weak self] in
+            DispatchQueue.main.async { self?.shortcutBlockMonitor.modifierPressed() }
+        }
+    }
+
+    private func showShortcutsBlockedPill() {
+        guard let screen = NSScreen.main else { return }
+        let appearance = headerPillAppearance
+        shortcutsBlockedPill.present(
+            ShortcutsBlockedNotice(),
+            on: screen,
+            glassStyle: appearance.glassStyle,
+            dockGlassStyle: appearance.dockGlassStyle,
+            haloStrength: appearance.effectiveTitleHaloStrength,
+            haloSize: CGFloat(appearance.titleHaloSize),
+            visibleDuration: 3
+        )
+        diag.report("shortcuts_blocked_pill_shown")
+    }
+
+    /// Drawn in the glass of the switcher mode in use, so it matches the overlay.
+    private var headerPillAppearance: SwitcherAppearance {
+        currentSettings.appearance(for: OverlayCardStyle(
+            previewsAvailable: spaceController?.windowPreviewsEnabled ?? true
+        ))
+    }
+
     private func showDesktopSwitchIndicator(
         _ presentation: DesktopSwitchIndicatorPresentation
     ) {
+        shortcutsBlockedPill.hideImmediately()
         let screen = presentation.displayID.flatMap { displayID in
             NSScreen.screens.first(where: { $0.displayID == displayID })
         } ?? NSScreen.screens.first(where: { $0.displayID == CGMainDisplayID() })
@@ -765,10 +817,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let window = desktopSwitchIndicatorWindows[presentation.stackID]
             ?? DesktopSwitchIndicatorWindow()
         desktopSwitchIndicatorWindows[presentation.stackID] = window
-        // Drawn in the glass of the switcher mode in use, so it matches the overlay.
-        let appearance = currentSettings.appearance(for: OverlayCardStyle(
-            previewsAvailable: spaceController?.windowPreviewsEnabled ?? true
-        ))
+        let appearance = headerPillAppearance
         window.present(
             presentation,
             on: screen,
@@ -1340,8 +1389,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         updateFeatureMenu()
     }
 
+    private static let shortcutsBlockedMenuTag = 200
+
+    static func showShortcutsBlocked(_ isBlocked: Bool, in menu: NSMenu) {
+        for item in menu.items where item.tag == shortcutsBlockedMenuTag {
+            item.isHidden = !isBlocked
+            item.isEnabled = false
+        }
+    }
+
     static func makeStatusMenu(target: AnyObject?) -> NSMenu {
         let menu = NSMenu()
+        for item in [
+            NSMenuItem(title: ShortcutsBlockedNotice().title, action: nil, keyEquivalent: ""),
+            NSMenuItem.separator(),
+        ] {
+            item.tag = shortcutsBlockedMenuTag
+            menu.addItem(item)
+        }
+        showShortcutsBlocked(false, in: menu)
         let featureMenu = NSMenu(title: "Features")
         for (index, title) in Self.featureMenuTitles.enumerated() {
             let item = NSMenuItem(title: title, action: #selector(toggleFeature(_:)), keyEquivalent: "")

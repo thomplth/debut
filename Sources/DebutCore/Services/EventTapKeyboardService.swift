@@ -40,6 +40,12 @@ public final class EventTapKeyboardService: KeyboardService, ShortcutRecordingSe
         get { configurationLock.withLock { storedFeatures } }
         set { configurationLock.withLock { storedFeatures = newValue } }
     }
+    private var storedOnModifierPressed: (@Sendable () -> Void)?
+    /// Called on the tap's thread. Modifiers still arrive while Secure Input hides key presses.
+    var onModifierPressed: (@Sendable () -> Void)? {
+        get { configurationLock.withLock { storedOnModifierPressed } }
+        set { configurationLock.withLock { storedOnModifierPressed = newValue } }
+    }
     private var storedOverlayVisible: Bool = false
     private var storedReleasesDelivered: UInt64 = 0
     public var releasesDelivered: UInt64 {
@@ -265,6 +271,10 @@ public final class EventTapKeyboardService: KeyboardService, ShortcutRecordingSe
             return event
         }
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        if type == .flagsChanged,
+           !event.flags.isDisjoint(with: [.maskCommand, .maskAlternate, .maskControl]) {
+            onModifierPressed?()
+        }
 
         // A release belongs to whoever received its press. The app already has this key down,
         // so holding the release back — as an overlay that opened mid-press used to — leaves
