@@ -17,15 +17,26 @@ trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$work"' EXIT
 export DEBUT_TART_QUEUE_DIR="$work/queue"
 export DEBUT_TART_QUEUE_POLL=0.1
 
-# A job holds the queue for $2 seconds and logs its start and end. Always run it with `&`, so
-# the job itself is the process that owns the ticket and `$!` names it.
+wait_until() {
+    for _ in {1..300}; do
+        "$@" && return
+        sleep 0.1
+    done
+    fail "timed out waiting for: $*"
+}
+
+has_joined() { grep -qx "owner=$1" "$DEBUT_TART_QUEUE_DIR"/*.ticket 2>/dev/null; }
+exists() { [[ -e "$1" ]]; }
+
+# A job holds the queue until the file $2 exists and logs its start and end. Always run it with
+# `&`, so the job itself is the process that owns the ticket and `$!` names it.
 queue_job() {
     # shellcheck source=/dev/null
     source "$queue_lib"
     trap tart_queue_leave EXIT
     tart_queue_enter "job $1" >/dev/null
     echo "start $1" >> "$work/log"
-    sleep "$2"
+    wait_until exists "$2"
     echo "end $1" >> "$work/log"
     # bash 3.2 skips an EXIT trap when a backgrounded function returns normally.
     tart_queue_leave
@@ -33,9 +44,11 @@ queue_job() {
 
 # Arrival order is service order, and no two jobs overlap.
 : > "$work/log"
-queue_job 1 0.8 & sleep 0.2
-queue_job 2 0.3 & sleep 0.2
-queue_job 3 0.3 &
+for job in 1 2 3; do
+    queue_job "$job" "$work/release" &
+    wait_until has_joined "job $job"
+done
+touch "$work/release"
 wait
 expected=$'start 1\nend 1\nstart 2\nend 2\nstart 3\nend 3'
 [[ "$(<"$work/log")" == "$expected" ]] \
@@ -53,9 +66,9 @@ printf 'pid=%s\nstart=Thu Jan  1 00:00:00 1970\ncreated=0\nowner=dead\n' "$dead_
 printf 'pid=%s\nstart=Thu Jan  1 00:00:00 1970\ncreated=0\nowner=recycled\n' "$$" \
     > "$DEBUT_TART_QUEUE_DIR/00000000000000002-0000002.ticket"
 : > "$work/log"
-queue_job 4 0 &
+queue_job 4 "$work/release" &
 job_pid=$!
-for _ in {1..30}; do [[ -s "$work/log" ]] && break; sleep 0.1; done
+for _ in {1..300}; do [[ -s "$work/log" ]] && break; sleep 0.1; done
 [[ -s "$work/log" ]] || fail "a dead or recycled owner's ticket blocked the queue"
 wait "$job_pid" 2>/dev/null || true
 [[ ! -e "$DEBUT_TART_QUEUE_DIR/00000000000000001-0000001.ticket" ]] || fail "a dead owner's ticket was not pruned"
@@ -63,11 +76,15 @@ wait "$job_pid" 2>/dev/null || true
 
 # A killed waiter cannot strand the jobs behind it, and a waiter never displaces the head.
 : > "$work/log"
-queue_job holder 1.2 & sleep 0.2
-queue_job victim 0.1 & victim=$!
-sleep 0.2
-queue_job after 0.1 & sleep 0.2
+rm "$work/release"
+queue_job holder "$work/release" &
+wait_until has_joined "job holder"
+queue_job victim "$work/release" & victim=$!
+wait_until has_joined "job victim"
+queue_job after "$work/release" &
+wait_until has_joined "job after"
 kill -9 "$victim" 2>/dev/null || true
+touch "$work/release"
 wait 2>/dev/null || true
 grep -q 'start victim' "$work/log" && fail "a killed waiter still ran"
 [[ "$(head -1 "$work/log")" == "start holder" ]] || fail "the head lost its turn to a waiter"
@@ -77,15 +94,15 @@ grep -q 'start after' "$work/log" || fail "a killed waiter stranded the job behi
 # The waiter keeps its place instead of abandoning the run.
 : > "$work/log"
 rm -f "$DEBUT_TART_QUEUE_DIR"/*.ticket
-queue_job holder 0.8 & sleep 0.2
-queue_job pruned 0.1 &
-for _ in {1..30}; do
-    (( $(ls "$DEBUT_TART_QUEUE_DIR"/*.ticket 2>/dev/null | wc -l) == 2 )) && break
-    sleep 0.1
-done
+rm "$work/release"
+queue_job holder "$work/release" &
+wait_until has_joined "job holder"
+queue_job pruned "$work/release" &
+wait_until has_joined "job pruned"
 pruned_ticket="$(ls "$DEBUT_TART_QUEUE_DIR"/*.ticket | tail -1)"
 # Keep pruning for a while, so a removal also lands between the waiter's own checks.
 for _ in {1..50}; do rm -f "$pruned_ticket"; sleep 0.01; done
+touch "$work/release"
 wait 2>/dev/null || true
 expected=$'start holder\nend holder\nstart pruned\nend pruned'
 [[ "$(<"$work/log")" == "$expected" ]] \
@@ -107,10 +124,12 @@ rm -f "$DEBUT_TART_QUEUE_DIR"/*.ticket
     source "$queue_lib"
     trap tart_queue_leave EXIT
     tart_queue_enter "long run" >/dev/null
-    sleep 1
-) & sleep 0.3
-wait_output="$(source "$queue_lib"; trap tart_queue_leave EXIT; tart_queue_enter "short run")"
+    wait_until grep -qs position "$work/wait-output"
+) &
+wait_until has_joined "long run"
+(source "$queue_lib"; trap tart_queue_leave EXIT; tart_queue_enter "short run") > "$work/wait-output"
 wait
+wait_output="$(<"$work/wait-output")"
 grep -q 'position 2 of 2; running: long run' <<< "$wait_output" \
     || fail "a waiter did not report its position and the running owner: $wait_output"
 grep -q 'acquired after' <<< "$wait_output" || fail "a waiter did not report how long it waited"
@@ -142,12 +161,14 @@ chmod +x "$stub/tart"
     source "$queue_lib"
     trap tart_queue_leave EXIT
     tart_queue_enter "busy run" >/dev/null
-    sleep 2
-) & sleep 0.3
+    wait_until exists "$work/stop-returned"
+) &
+wait_until has_joined "busy run"
 set +e
 stop_output="$(PATH="$stub:$PATH" scripts/tart-e2e.sh stop 2>&1)"
 stop_status=$?
 set -e
+touch "$work/stop-returned"
 wait
 (( stop_status != 0 )) || fail "stop succeeded while another run held the queue"
 grep -q 'busy run' <<< "$stop_output" || fail "stop did not name the run it protected: $stop_output"
